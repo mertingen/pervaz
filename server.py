@@ -18,12 +18,13 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
 
-def load_smtp_env():
-    path = os.path.join(ROOT, 'data', 'smtp.env')
+def load_env_file(path):
     try:
         handle = open(path, encoding='utf-8')
     except FileNotFoundError:
@@ -40,9 +41,13 @@ def load_smtp_env():
             os.environ[key] = value.strip().strip('"').strip("'")
 
 
-load_smtp_env()
-DB_PATH = os.environ.get('ODA_DB', os.path.join(ROOT, 'data', 'oda.sqlite'))
+load_env_file(os.path.join(ROOT, 'data', 'smtp.env'))
+load_env_file(os.path.join(ROOT, 'data', 'mongo.env'))
+MONGO_URL = os.environ.get('ODA_MONGO_URL', '').strip()
+MONGO_DB_NAME = os.environ.get('ODA_MONGO_DB', 'pervaz').strip() or 'pervaz'
 PEPPER_PATH = os.environ.get('ODA_RECOVERY_KEY', os.path.join(ROOT, 'data', 'recovery.key'))
+CLIENT = None
+DB = None
 def bind_host():
     raw = os.environ.get('ODA_HOST', '127.0.0.1').strip().lower()
     if raw in ('127.0.0.1', '::1', '0.0.0.0'):
@@ -98,106 +103,118 @@ VOLUME_NAMES = (
 )
 
 
-def connect():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('PRAGMA journal_mode = WAL')
-    return conn
+def as_bytes(value):
+    if not value:
+        return b''
+    if isinstance(value, bytes):
+        return value
+    return bytes(value)
+
+
+def user_row(doc):
+    if not doc:
+        return None
+    return {
+        'id': doc['_id'],
+        'name': doc.get('name') or '',
+        'name_hash': doc.get('name_hash') or '',
+        'salt': as_bytes(doc.get('salt')),
+        'password_hash': as_bytes(doc.get('password_hash')),
+        'kdf_salt': as_bytes(doc.get('kdf_salt')),
+        'email': doc.get('email') or '',
+        'pass_wrap': doc.get('pass_wrap') or '',
+        'recovery_wrap': doc.get('recovery_wrap') or '',
+        'created': doc.get('created') or 0,
+    }
+
+
+def next_id(name):
+    doc = DB.counters.find_one_and_update(
+        {'_id': name},
+        {'$inc': {'n': 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc['n'])
+
+
+def import_sqlite():
+    path = os.path.join(ROOT, 'data', 'oda.sqlite')
+    if not os.path.isfile(path):
+        return
+    src = sqlite3.connect(path)
+    src.row_factory = sqlite3.Row
+    try:
+        rows = src.execute('SELECT * FROM users').fetchall()
+        highest = 0
+        for row in rows:
+            name_hash = row['name_hash'] or ''
+            if not name_hash:
+                folded = ' '.join((row['name'] or '').split())
+                if re.fullmatch(r'[0-9a-f]{64}', folded):
+                    name_hash = folded
+                elif folded:
+                    name_hash = hashlib.sha256(folded.encode('utf-8')).hexdigest()
+            if not name_hash:
+                continue
+            highest = max(highest, int(row['id']))
+            existing = DB.users.find_one({'name_hash': name_hash})
+            if existing:
+                user_id = existing['_id']
+            else:
+                user_id = int(row['id'])
+                user = {
+                    '_id': user_id,
+                    'name': name_hash,
+                    'name_hash': name_hash,
+                    'salt': as_bytes(row['salt']),
+                    'password_hash': as_bytes(row['password_hash']),
+                    'created': int(row['created'] or 0),
+                }
+                if row['kdf_salt']:
+                    user['kdf_salt'] = as_bytes(row['kdf_salt'])
+                if row['email']:
+                    user['email'] = row['email']
+                if row['pass_wrap']:
+                    user['pass_wrap'] = row['pass_wrap']
+                if row['recovery_wrap']:
+                    user['recovery_wrap'] = row['recovery_wrap']
+                DB.users.insert_one(user)
+            if DB.rooms.find_one({'_id': user_id}):
+                continue
+            room = src.execute('SELECT * FROM settings WHERE user_id = ?', (row['id'],)).fetchone()
+            if not room:
+                continue
+            doc = {'_id': user_id}
+            for key in (
+                'active_id', 'time', 'time_mode', 'quiet', 'backed_at', 'today_day',
+                'today_words', 'layout', 'volumes', 'script', 'saved_at', 'vault',
+            ):
+                if key in room.keys() and room[key] is not None:
+                    doc[key] = room[key]
+            DB.rooms.insert_one(doc)
+        if highest:
+            DB.counters.update_one({'_id': 'users'}, {'$max': {'n': highest}}, upsert=True)
+    finally:
+        src.close()
 
 
 def init_db():
-    with connect() as conn:
-        conn.executescript(
-            '''
-            CREATE TABLE IF NOT EXISTS users (
-              id INTEGER PRIMARY KEY,
-              name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-              salt BLOB NOT NULL,
-              password_hash BLOB NOT NULL,
-              created INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-              token TEXT PRIMARY KEY,
-              user_id INTEGER NOT NULL REFERENCES users(id),
-              created INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS folders (
-              user_id INTEGER NOT NULL REFERENCES users(id),
-              id TEXT NOT NULL,
-              name TEXT NOT NULL,
-              position INTEGER NOT NULL,
-              PRIMARY KEY (user_id, id)
-            );
-            CREATE TABLE IF NOT EXISTS docs (
-              user_id INTEGER NOT NULL REFERENCES users(id),
-              id TEXT NOT NULL,
-              title TEXT NOT NULL DEFAULT '',
-              custom_title INTEGER NOT NULL DEFAULT 0,
-              body TEXT NOT NULL DEFAULT '',
-              cursor_at INTEGER NOT NULL DEFAULT 0,
-              updated INTEGER NOT NULL,
-              folder_id TEXT,
-              shelved INTEGER NOT NULL DEFAULT 0,
-              piece_id TEXT,
-              sheet_no INTEGER NOT NULL DEFAULT 1,
-              position INTEGER NOT NULL,
-              PRIMARY KEY (user_id, id)
-            );
-            CREATE TABLE IF NOT EXISTS settings (
-              user_id INTEGER PRIMARY KEY REFERENCES users(id),
-              active_id TEXT,
-              time TEXT,
-              time_mode TEXT,
-              quiet INTEGER NOT NULL DEFAULT 0,
-              backed_at INTEGER,
-              today_day TEXT,
-              today_words INTEGER NOT NULL DEFAULT 0,
-              layout TEXT,
-              volumes TEXT,
-              script TEXT,
-              saved_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS reset_tokens (
-              token_hash TEXT PRIMARY KEY,
-              user_id INTEGER NOT NULL REFERENCES users(id),
-              expires INTEGER NOT NULL
-            );
-            '''
-        )
-        columns = {row[1] for row in conn.execute('PRAGMA table_info(settings)')}
-        if 'script' not in columns:
-            conn.execute('ALTER TABLE settings ADD COLUMN script TEXT')
-        if 'vault' not in columns:
-            conn.execute('ALTER TABLE settings ADD COLUMN vault TEXT')
-        user_cols = {row[1] for row in conn.execute('PRAGMA table_info(users)')}
-        if 'name_hash' not in user_cols:
-            conn.execute('ALTER TABLE users ADD COLUMN name_hash TEXT')
-        if 'kdf_salt' not in user_cols:
-            conn.execute('ALTER TABLE users ADD COLUMN kdf_salt BLOB')
-        if 'email' not in user_cols:
-            conn.execute('ALTER TABLE users ADD COLUMN email TEXT')
-        if 'pass_wrap' not in user_cols:
-            conn.execute('ALTER TABLE users ADD COLUMN pass_wrap TEXT')
-        if 'recovery_wrap' not in user_cols:
-            conn.execute('ALTER TABLE users ADD COLUMN recovery_wrap TEXT')
-        conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email)')
-        rows = conn.execute('SELECT id, name, name_hash FROM users').fetchall()
-        for row in rows:
-            current = row['name_hash']
-            if not current:
-                folded = ' '.join((row['name'] or '').split())
-                if re.fullmatch(r'[0-9a-f]{64}', folded):
-                    current = folded
-                else:
-                    current = hashlib.sha256(folded.encode('utf-8')).hexdigest()
-            if row['name'] != current or row['name_hash'] != current:
-                conn.execute(
-                    'UPDATE users SET name = ?, name_hash = ? WHERE id = ?',
-                    (current, current, row['id']),
-                )
-        conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_name_hash ON users(name_hash)')
+    global CLIENT, DB
+    if not MONGO_URL:
+        raise SystemExit('ODA_MONGO_URL yok')
+    CLIENT = MongoClient(MONGO_URL, serverSelectionTimeoutMS=8000)
+    CLIENT.admin.command('ping')
+    DB = CLIENT[MONGO_DB_NAME]
+    DB.users.create_index('name_hash', unique=True)
+    DB.users.create_index(
+        'email',
+        unique=True,
+        partialFilterExpression={'email': {'$type': 'string'}},
+    )
+    DB.sessions.create_index('user_id')
+    DB.resets.create_index('user_id')
+    import_sqlite()
 
 
 def clean_id(value):
@@ -296,6 +313,16 @@ def wrap_blob(value):
 def load_pepper():
     global PEPPER
     if PEPPER:
+        return PEPPER
+    raw_env = os.environ.get('ODA_PEPPER', '').strip()
+    if raw_env:
+        try:
+            key = base64.b64decode(raw_env, validate=True)
+        except (ValueError, TypeError):
+            raise SystemExit('ODA_PEPPER bozuk')
+        if len(key) != 32:
+            raise SystemExit('ODA_PEPPER bozuk')
+        PEPPER = key
         return PEPPER
     try:
         with open(PEPPER_PATH, 'rb') as handle:
@@ -556,163 +583,125 @@ def clean_room(payload):
     }
 
 
-def room_json(conn, user_id):
-    settings = conn.execute('SELECT * FROM settings WHERE user_id = ?', (user_id,)).fetchone()
+def stored_json(value):
+    if value is None:
+        return None
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def room_json(user_id):
+    settings = DB.rooms.find_one({'_id': user_id})
     if not settings:
         return {'empty': True}
     folders = [
         {'id': row['id'], 'name': row['name']}
-        for row in conn.execute(
-            'SELECT id, name FROM folders WHERE user_id = ? ORDER BY position',
-            (user_id,),
-        )
+        for row in (settings.get('folders') or [])
     ]
     docs = []
-    for row in conn.execute('SELECT * FROM docs WHERE user_id = ? ORDER BY position', (user_id,)):
+    for row in settings.get('docs') or []:
         docs.append({
             'id': row['id'],
-            'title': row['title'],
-            'customTitle': bool(row['custom_title']),
-            'body': row['body'],
-            'cursor': row['cursor_at'],
-            'updated': row['updated'],
-            'folderId': row['folder_id'],
-            'shelved': bool(row['shelved']),
-            'pieceId': row['piece_id'],
-            'sheetNo': row['sheet_no'],
+            'title': row.get('title') or '',
+            'customTitle': bool(row.get('custom_title')),
+            'body': row.get('body') or '',
+            'cursor': row.get('cursor_at') or 0,
+            'updated': row.get('updated') or 0,
+            'folderId': row.get('folder_id'),
+            'shelved': bool(row.get('shelved')),
+            'pieceId': row.get('piece_id'),
+            'sheetNo': row.get('sheet_no') or 1,
         })
-    try:
-        layout = json.loads(settings['layout'] or 'null')
-    except json.JSONDecodeError:
-        layout = None
-    try:
-        volumes = json.loads(settings['volumes'] or 'null')
-    except json.JSONDecodeError:
-        volumes = None
-    try:
-        script = json.loads(settings['script'] or 'null')
-    except (json.JSONDecodeError, KeyError, IndexError):
-        script = None
-    vault_raw = None
-    try:
-        vault_raw = settings['vault']
-    except (KeyError, IndexError):
-        vault_raw = None
-    if vault_raw:
-        try:
-            vault = json.loads(vault_raw)
-        except json.JSONDecodeError:
-            vault = None
-        if isinstance(vault, dict) and clean_vault(vault):
-            return {
-                'version': 3,
-                'vault': {'iv': vault['iv'], 'ct': vault['ct']},
-                'savedAt': settings['saved_at'],
-            }
+    layout = stored_json(settings.get('layout'))
+    volumes = stored_json(settings.get('volumes'))
+    script = stored_json(settings.get('script'))
+    vault = stored_json(settings.get('vault'))
+    if isinstance(vault, dict) and clean_vault(vault):
+        return {
+            'version': 3,
+            'vault': {'iv': vault['iv'], 'ct': vault['ct']},
+            'savedAt': settings.get('saved_at') or 0,
+        }
     if not docs and not folders:
         return {'empty': True}
     return {
         'version': 3,
-        'activeId': settings['active_id'],
-        'time': settings['time'],
-        'timeMode': settings['time_mode'],
-        'quiet': bool(settings['quiet']),
-        'backedAt': settings['backed_at'],
-        'today': {'day': settings['today_day'] or '', 'words': settings['today_words'] or 0},
+        'activeId': settings.get('active_id'),
+        'time': settings.get('time'),
+        'timeMode': settings.get('time_mode'),
+        'quiet': bool(settings.get('quiet')),
+        'backedAt': settings.get('backed_at'),
+        'today': {'day': settings.get('today_day') or '', 'words': settings.get('today_words') or 0},
         'layout': layout,
         'volumes': volumes,
         'script': clean_script(script),
-        'savedAt': settings['saved_at'],
+        'savedAt': settings.get('saved_at') or 0,
         'folders': folders,
         'docs': docs,
     }
 
 
-def save_vault(conn, user_id, vault, saved_at):
-    conn.execute('DELETE FROM docs WHERE user_id = ?', (user_id,))
-    conn.execute('DELETE FROM folders WHERE user_id = ?', (user_id,))
+def save_vault(user_id, vault, saved_at):
     stamp = saved_at or int(time.time() * 1000)
-    conn.execute(
-        '''INSERT INTO settings (
-             user_id, active_id, time, time_mode, quiet, backed_at, today_day, today_words,
-             layout, volumes, script, saved_at, vault
-           ) VALUES (?, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL, ?, ?)
-           ON CONFLICT(user_id) DO UPDATE SET
-             active_id = NULL,
-             time = NULL,
-             time_mode = NULL,
-             quiet = 0,
-             backed_at = NULL,
-             today_day = NULL,
-             today_words = 0,
-             layout = NULL,
-             volumes = NULL,
-             script = NULL,
-             saved_at = excluded.saved_at,
-             vault = excluded.vault''',
-        (user_id, stamp, json.dumps(vault, separators=(',', ':'))),
+    DB.rooms.replace_one(
+        {'_id': user_id},
+        {'_id': user_id, 'saved_at': stamp, 'vault': vault, 'quiet': 0, 'today_words': 0},
+        upsert=True,
     )
 
 
-def save_room(conn, user_id, room):
-    conn.execute('DELETE FROM docs WHERE user_id = ?', (user_id,))
-    conn.execute('DELETE FROM folders WHERE user_id = ?', (user_id,))
-    conn.executemany(
-        'INSERT INTO folders (user_id, id, name, position) VALUES (?, ?, ?, ?)',
-        [(user_id, folder['id'], folder['name'], folder['position']) for folder in room['folders']],
-    )
-    conn.executemany(
-        '''INSERT INTO docs (
-             user_id, id, title, custom_title, body, cursor_at, updated, folder_id,
-             shelved, piece_id, sheet_no, position
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-        [(
-            user_id, doc['id'], doc['title'], doc['custom_title'], doc['body'], doc['cursor_at'],
-            doc['updated'], doc['folder_id'], doc['shelved'], doc['piece_id'], doc['sheet_no'], doc['position'],
-        ) for doc in room['docs']],
-    )
-    conn.execute(
-        '''INSERT INTO settings (
-             user_id, active_id, time, time_mode, quiet, backed_at, today_day, today_words,
-             layout, volumes, script, saved_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(user_id) DO UPDATE SET
-             active_id = excluded.active_id,
-             time = excluded.time,
-             time_mode = excluded.time_mode,
-             quiet = excluded.quiet,
-             backed_at = excluded.backed_at,
-             today_day = excluded.today_day,
-             today_words = excluded.today_words,
-             layout = excluded.layout,
-             volumes = excluded.volumes,
-             script = excluded.script,
-             saved_at = excluded.saved_at''',
-        (
-            user_id, room['active_id'], room['time'], room['time_mode'], room['quiet'], room['backed_at'],
-            room['today_day'], room['today_words'], json.dumps(room['layout']), json.dumps(room['volumes']),
-            json.dumps(room['script']),
-            room['saved_at'] or int(time.time() * 1000),
-        ),
+def save_room(user_id, room):
+    DB.rooms.replace_one(
+        {'_id': user_id},
+        {
+            '_id': user_id,
+            'active_id': room['active_id'],
+            'time': room['time'],
+            'time_mode': room['time_mode'],
+            'quiet': 1 if room['quiet'] else 0,
+            'backed_at': room['backed_at'],
+            'today_day': room['today_day'],
+            'today_words': room['today_words'],
+            'layout': room['layout'],
+            'volumes': room['volumes'],
+            'script': room['script'],
+            'saved_at': room['saved_at'] or int(time.time() * 1000),
+            'folders': room['folders'],
+            'docs': room['docs'],
+        },
+        upsert=True,
     )
 
 
-def user_from_token(conn, token):
+def user_from_token(token):
     if not token:
         return None
-    row = conn.execute(
-        '''SELECT users.id, users.name, sessions.created
-           FROM sessions JOIN users ON users.id = sessions.user_id
-           WHERE sessions.token = ?''',
-        (token,),
-    ).fetchone()
-    if not row:
+    session = DB.sessions.find_one({'_id': token})
+    if not session:
         return None
-    if int(time.time()) - row['created'] > SESSION_SECONDS:
-        conn.execute('DELETE FROM sessions WHERE token = ?', (token,))
-        conn.commit()
+    if int(time.time()) - int(session.get('created') or 0) > SESSION_SECONDS:
+        DB.sessions.delete_one({'_id': token})
         return None
-    return row
+    user = DB.users.find_one({'_id': session.get('user_id')})
+    if not user:
+        return None
+    return {'id': user['_id'], 'name': user.get('name') or ''}
+
+
+def open_session(user_id):
+    token = secrets.token_urlsafe(32)
+    DB.sessions.insert_one({'_id': token, 'user_id': user_id, 'created': int(time.time())})
+    stale = list(DB.sessions.find({'user_id': user_id}, {'_id': 1}).sort('created', -1))
+    extra = [row['_id'] for row in stale[8:]]
+    if extra:
+        DB.sessions.delete_many({'_id': {'$in': extra}})
+    return token
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -871,20 +860,6 @@ class Handler(SimpleHTTPRequestHandler):
         else:
             self.end_json(404, err('missing', 'Bulunamadı'))
 
-    def open_session(self, conn, user_id):
-        token = secrets.token_urlsafe(32)
-        conn.execute(
-            'INSERT INTO sessions (token, user_id, created) VALUES (?, ?, ?)',
-            (token, user_id, int(time.time())),
-        )
-        stale = conn.execute(
-            'SELECT token FROM sessions WHERE user_id = ? ORDER BY created DESC',
-            (user_id,),
-        ).fetchall()
-        for row in stale[8:]:
-            conn.execute('DELETE FROM sessions WHERE token = ?', (row['token'],))
-        return token
-
     def register(self):
         payload = self.read_json()
         if self.limited('reg:' + self.client_ip(), 8, 3600):
@@ -914,28 +889,33 @@ class Handler(SimpleHTTPRequestHandler):
             return
         digest = hashlib.sha256(verifier).digest()
         now = int(time.time())
-        with connect() as conn:
-            if conn.execute('SELECT 1 FROM users WHERE name_hash = ?', (name_hash,)).fetchone():
-                self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
-                return
-            if conn.execute('SELECT 1 FROM users WHERE email = ?', (email,)).fetchone():
+        if DB.users.find_one({'name_hash': name_hash}):
+            self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
+            return
+        if DB.users.find_one({'email': email}):
+            self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
+            return
+        user_id = next_id('users')
+        try:
+            DB.users.insert_one({
+                '_id': user_id,
+                'name': name_hash,
+                'name_hash': name_hash,
+                'salt': kdf_salt,
+                'password_hash': digest,
+                'created': now,
+                'kdf_salt': kdf_salt,
+                'email': email,
+                'pass_wrap': store_wrap(pass_wrap),
+                'recovery_wrap': recovery,
+            })
+        except DuplicateKeyError as err:
+            if 'email' in str(err).lower():
                 self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
-                return
-            try:
-                cur = conn.execute(
-                    '''INSERT INTO users (
-                         name, salt, password_hash, created, name_hash, kdf_salt, email, pass_wrap, recovery_wrap
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (name_hash, kdf_salt, digest, now, name_hash, kdf_salt, email, store_wrap(pass_wrap), recovery),
-                )
-            except sqlite3.IntegrityError as err:
-                if 'email' in str(err).lower():
-                    self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
-                else:
-                    self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
-                return
-            token = self.open_session(conn, cur.lastrowid)
-        self.end_json(200, {'ok': True}, cookie=token)
+            else:
+                self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
+            return
+        self.end_json(200, {'ok': True}, cookie=open_session(user_id))
 
     def account_salt(self):
         payload = self.read_json()
@@ -945,11 +925,7 @@ class Handler(SimpleHTTPRequestHandler):
         if not name_hash:
             self.end_json(400, err('name', 'Adını yaz'))
             return
-        with connect() as conn:
-            row = conn.execute(
-                'SELECT kdf_salt FROM users WHERE name_hash = ?',
-                (name_hash,),
-            ).fetchone()
+        row = user_row(DB.users.find_one({'name_hash': name_hash}))
         if row and row['kdf_salt']:
             self.end_json(200, {'salt': base64.b64encode(row['kdf_salt']).decode('ascii')})
             return
@@ -970,66 +946,61 @@ class Handler(SimpleHTTPRequestHandler):
         if name_hash and self.limited('login-name:' + name_hash, 12, 900):
             return
         verifier = b64_bytes(payload.get('verifier'), 32)
-        with connect() as conn:
-            row = conn.execute('SELECT * FROM users WHERE name_hash = ?', (name_hash or '',)).fetchone()
-            if not row:
+        row = user_row(DB.users.find_one({'name_hash': name_hash or ''}))
+        if not row:
+            self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+            return
+        if row['kdf_salt']:
+            if not verifier:
                 self.end_json(401, err('auth', 'Ad veya parola yanlış'))
                 return
-            if row['kdf_salt']:
-                if not verifier:
-                    self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+            digest = hashlib.sha256(verifier).digest()
+            if not secrets.compare_digest(digest, row['password_hash']):
+                self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+                return
+        else:
+            password = payload.get('password') if isinstance(payload.get('password'), str) else ''
+            if not clean_password(password):
+                self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+                return
+            _, digest = hash_password(password, row['salt'])
+            if not secrets.compare_digest(digest, row['password_hash']):
+                self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+                return
+            kdf_salt = b64_bytes(payload.get('kdfSalt'), 16)
+            if not verifier or not kdf_salt:
+                self.end_json(401, err('auth', 'Ad veya parola yanlış'))
+                return
+            pass_wrap = clean_vault(payload.get('passWrap'))
+            data_key = b64_bytes(payload.get('dataKey'), 32)
+            fields = {
+                'kdf_salt': kdf_salt,
+                'salt': kdf_salt,
+                'password_hash': hashlib.sha256(verifier).digest(),
+            }
+            if pass_wrap and data_key:
+                try:
+                    fields['recovery_wrap'] = seal_recovery(data_key)
+                except Exception:
+                    self.end_json(500, err('lock', 'Şifre hazırlanamadı'))
                     return
-                digest = hashlib.sha256(verifier).digest()
-                if not secrets.compare_digest(digest, row['password_hash']):
-                    self.end_json(401, err('auth', 'Ad veya parola yanlış'))
-                    return
-            else:
-                password = payload.get('password') if isinstance(payload.get('password'), str) else ''
-                if not clean_password(password):
-                    self.end_json(401, err('auth', 'Ad veya parola yanlış'))
-                    return
-                _, digest = hash_password(password, row['salt'])
-                if not secrets.compare_digest(digest, row['password_hash']):
-                    self.end_json(401, err('auth', 'Ad veya parola yanlış'))
-                    return
-                kdf_salt = b64_bytes(payload.get('kdfSalt'), 16)
-                if not verifier or not kdf_salt:
-                    self.end_json(401, err('auth', 'Ad veya parola yanlış'))
-                    return
-                pass_wrap = clean_vault(payload.get('passWrap'))
-                data_key = b64_bytes(payload.get('dataKey'), 32)
-                if pass_wrap and data_key:
-                    try:
-                        recovery = seal_recovery(data_key)
-                    except Exception:
-                        self.end_json(500, err('lock', 'Şifre hazırlanamadı'))
-                        return
-                    conn.execute(
-                        '''UPDATE users
-                           SET kdf_salt = ?, salt = ?, password_hash = ?, pass_wrap = ?, recovery_wrap = ?
-                           WHERE id = ?''',
-                        (kdf_salt, kdf_salt, hashlib.sha256(verifier).digest(), store_wrap(pass_wrap), recovery, row['id']),
-                    )
-                else:
-                    conn.execute(
-                        'UPDATE users SET kdf_salt = ?, salt = ?, password_hash = ? WHERE id = ?',
-                        (kdf_salt, kdf_salt, hashlib.sha256(verifier).digest(), row['id']),
-                    )
-            body, token = self.login_body(conn, row['id'], payload)
+                fields['pass_wrap'] = store_wrap(pass_wrap)
+            DB.users.update_one({'_id': row['id']}, {'$set': fields})
+        body, token = self.login_body(row['id'], payload)
         self.end_json(200, body, cookie=token)
 
-    def login_body(self, conn, user_id, payload):
-        row = conn.execute('SELECT email, pass_wrap FROM users WHERE id = ?', (user_id,)).fetchone()
+    def login_body(self, user_id, payload):
+        row = user_row(DB.users.find_one({'_id': user_id}))
         email_error = None
         if row and not row['email']:
             mail = clean_email(payload.get('email'))
             if mail:
-                taken = conn.execute('SELECT id FROM users WHERE email = ?', (mail,)).fetchone()
-                if taken and taken['id'] != user_id:
+                taken = DB.users.find_one({'email': mail})
+                if taken and taken['_id'] != user_id:
                     email_error = 'mailTaken'
                 else:
-                    conn.execute('UPDATE users SET email = ? WHERE id = ?', (mail, user_id))
-        fresh = conn.execute('SELECT email, pass_wrap FROM users WHERE id = ?', (user_id,)).fetchone()
+                    DB.users.update_one({'_id': user_id}, {'$set': {'email': mail}})
+        fresh = user_row(DB.users.find_one({'_id': user_id}))
         body = {'ok': True}
         wrap = wrap_blob(fresh['pass_wrap']) if fresh else None
         if wrap:
@@ -1039,7 +1010,7 @@ class Handler(SimpleHTTPRequestHandler):
         if email_error:
             body['emailError'] = 'Bu e-posta kullanılıyor'
             body['emailErrorCode'] = email_error
-        return body, self.open_session(conn, user_id)
+        return body, open_session(user_id)
 
     def forgot(self):
         payload = self.read_json()
@@ -1056,51 +1027,49 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_json(503, err('mailDown', 'E-mail şu an gönderilemiyor'))
             return
         raw = None
-        with connect() as conn:
-            conn.execute('DELETE FROM reset_tokens WHERE expires < ?', (int(time.time()),))
-            row = conn.execute(
-                'SELECT id, recovery_wrap FROM users WHERE email = ?',
-                (email,),
-            ).fetchone()
-            if row and wrap_blob(row['recovery_wrap']):
-                raw = secrets.token_urlsafe(32)
-                digest = token_hash(raw)
-                conn.execute('DELETE FROM reset_tokens WHERE user_id = ?', (row['id'],))
-                conn.execute(
-                    'INSERT INTO reset_tokens (token_hash, user_id, expires) VALUES (?, ?, ?)',
-                    (digest, row['id'], int(time.time()) + RESET_SECONDS),
-                )
+        DB.resets.delete_many({'expires': {'$lt': int(time.time())}})
+        row = user_row(DB.users.find_one({'email': email}))
+        if row and wrap_blob(row['recovery_wrap']):
+            raw = secrets.token_urlsafe(32)
+            digest = token_hash(raw)
+            DB.resets.delete_many({'user_id': row['id']})
+            DB.resets.insert_one({
+                '_id': digest,
+                'user_id': row['id'],
+                'expires': int(time.time()) + RESET_SECONDS,
+            })
         if raw and not send_reset_mail(email, raw, mail_lang):
-            with connect() as conn:
-                conn.execute('DELETE FROM reset_tokens WHERE token_hash = ?', (token_hash(raw),))
+            DB.resets.delete_one({'_id': token_hash(raw)})
             self.end_json(503, err('mailFail', 'E-mail gönderilemedi'))
             return
         self.end_json(200, {'ok': True, 'note': FORGOT_NOTE})
 
-    def reset_row(self, conn, digest):
+    def reset_row(self, digest):
         if not digest:
             return None
-        row = conn.execute(
-            '''SELECT reset_tokens.expires, reset_tokens.user_id, users.name_hash, users.recovery_wrap
-               FROM reset_tokens JOIN users ON users.id = reset_tokens.user_id
-               WHERE reset_tokens.token_hash = ?''',
-            (digest,),
-        ).fetchone()
-        if not row:
+        token = DB.resets.find_one({'_id': digest})
+        if not token:
             return None
-        if row['expires'] < int(time.time()):
-            conn.execute('DELETE FROM reset_tokens WHERE token_hash = ?', (digest,))
+        if int(token.get('expires') or 0) < int(time.time()):
+            DB.resets.delete_one({'_id': digest})
             return None
-        return row
+        user = user_row(DB.users.find_one({'_id': token.get('user_id')}))
+        if not user:
+            return None
+        return {
+            'expires': token['expires'],
+            'user_id': user['id'],
+            'name_hash': user['name_hash'],
+            'recovery_wrap': user['recovery_wrap'],
+        }
 
     def reset_verify(self):
         payload = self.read_json()
         if self.limited('reset-verify:' + self.client_ip(), 20, 3600):
             return
         digest = token_hash(payload.get('token')) if isinstance(payload, dict) else None
-        with connect() as conn:
-            row = self.reset_row(conn, digest)
-            key = open_recovery(row['recovery_wrap']) if row else None
+        row = self.reset_row(digest)
+        key = open_recovery(row['recovery_wrap']) if row else None
         if not key:
             self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
             return
@@ -1121,21 +1090,21 @@ class Handler(SimpleHTTPRequestHandler):
         if not digest or not name_hash or not verifier or not kdf_salt or not pass_wrap:
             self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
             return
-        with connect() as conn:
-            row = self.reset_row(conn, digest)
-            if not row:
-                self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
-                return
-            if row['name_hash'] != name_hash:
-                self.end_json(400, err('nameMismatch', 'Bu ad, bağlantıdaki hesapla eşleşmiyor'))
-                return
-            conn.execute(
-                'UPDATE users SET kdf_salt = ?, salt = ?, password_hash = ?, pass_wrap = ? WHERE id = ?',
-                (kdf_salt, kdf_salt, hashlib.sha256(verifier).digest(), store_wrap(pass_wrap), row['user_id']),
-            )
-            conn.execute('DELETE FROM reset_tokens WHERE user_id = ?', (row['user_id'],))
-            token = self.open_session(conn, row['user_id'])
-        self.end_json(200, {'ok': True}, cookie=token)
+        row = self.reset_row(digest)
+        if not row:
+            self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
+            return
+        if row['name_hash'] != name_hash:
+            self.end_json(400, err('nameMismatch', 'Bu ad, bağlantıdaki hesapla eşleşmiyor'))
+            return
+        DB.users.update_one({'_id': row['user_id']}, {'$set': {
+            'kdf_salt': kdf_salt,
+            'salt': kdf_salt,
+            'password_hash': hashlib.sha256(verifier).digest(),
+            'pass_wrap': store_wrap(pass_wrap),
+        }})
+        DB.resets.delete_many({'user_id': row['user_id']})
+        self.end_json(200, {'ok': True}, cookie=open_session(row['user_id']))
 
     def set_email(self):
         user = self.current_user()
@@ -1151,12 +1120,15 @@ class Handler(SimpleHTTPRequestHandler):
         if not email:
             self.end_json(400, err('mail', 'E-posta adresini yaz'))
             return
-        with connect() as conn:
-            taken = conn.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone()
-            if taken and taken['id'] != user['id']:
-                self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
-                return
-            conn.execute('UPDATE users SET email = ? WHERE id = ?', (email, user['id']))
+        taken = DB.users.find_one({'email': email})
+        if taken and taken['_id'] != user['id']:
+            self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
+            return
+        try:
+            DB.users.update_one({'_id': user['id']}, {'$set': {'email': email}})
+        except DuplicateKeyError:
+            self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
+            return
         self.end_json(200, {'ok': True})
 
     def store_missing_wrap(self):
@@ -1182,41 +1154,37 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception:
             self.end_json(500, err('lock', 'Şifre hazırlanamadı'))
             return
-        with connect() as conn:
-            row = conn.execute(
-                'SELECT pass_wrap, recovery_wrap FROM users WHERE id = ?',
-                (user['id'],),
-            ).fetchone()
-            if not row:
-                self.end_json(401, err('noSession', 'Oturum açık değil'))
-                return
-            if not row['pass_wrap']:
-                conn.execute(
-                    'UPDATE users SET pass_wrap = ? WHERE id = ? AND pass_wrap IS NULL',
-                    (store_wrap(pass_wrap), user['id']),
-                )
-            if not row['recovery_wrap']:
-                conn.execute(
-                    'UPDATE users SET recovery_wrap = ? WHERE id = ? AND recovery_wrap IS NULL',
-                    (recovery, user['id']),
-                )
+        row = user_row(DB.users.find_one({'_id': user['id']}))
+        if not row:
+            self.end_json(401, err('noSession', 'Oturum açık değil'))
+            return
+        empty = {'$in': [None, '']}
+        missing = lambda field: {'$or': [{field: empty}, {field: {'$exists': False}}]}
+        if not row['pass_wrap']:
+            DB.users.update_one(
+                {'_id': user['id'], **missing('pass_wrap')},
+                {'$set': {'pass_wrap': store_wrap(pass_wrap)}},
+            )
+        if not row['recovery_wrap']:
+            DB.users.update_one(
+                {'_id': user['id'], **missing('recovery_wrap')},
+                {'$set': {'recovery_wrap': recovery}},
+            )
         self.end_json(200, {'ok': True})
 
     def logout(self):
         if self.limited('out:' + self.client_ip(), 30, 60):
             return
         token = self.token()
-        with connect() as conn:
-            if token:
-                conn.execute('DELETE FROM sessions WHERE token = ?', (token,))
+        if token:
+            DB.sessions.delete_one({'_id': token})
         self.end_json(200, {'ok': True}, clear_cookie=True)
 
     def current_user(self):
-        with connect() as conn:
-            row = user_from_token(conn, self.token())
-            if not row:
-                return None
-            return {'id': row['id'], 'name': row['name']}
+        row = user_from_token(self.token())
+        if not row:
+            return None
+        return {'id': row['id'], 'name': row['name']}
 
     def me(self):
         if self.limited('me:' + self.client_ip(), 90, 60):
@@ -1234,8 +1202,7 @@ class Handler(SimpleHTTPRequestHandler):
         if not user:
             self.end_json(401, err('noSession', 'Oturum açık değil'))
             return
-        with connect() as conn:
-            self.end_json(200, room_json(conn, user['id']))
+        self.end_json(200, room_json(user['id']))
 
     def write_room(self):
         user = self.current_user()
@@ -1255,8 +1222,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_json(400, err('room', 'Oda verisi okunamadı'))
             return
         saved_at = as_int(payload.get('savedAt'))
-        with connect() as conn:
-            save_vault(conn, user['id'], vault, saved_at)
+        save_vault(user['id'], vault, saved_at)
         self.end_json(200, {'ok': True})
 
 
@@ -1265,6 +1231,7 @@ def main():
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print('Pervaz http://%s:%s' % (HOST, PORT), flush=True)
+    print('Hesaplar MongoDB', flush=True)
     if smtp_ready():
         print('E-mail yolu açık', flush=True)
     server.serve_forever()

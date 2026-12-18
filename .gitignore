@@ -1,7 +1,9 @@
 __pycache__/
 *.py[cod]
+.venv/
 
 data/smtp.env
+data/mongo.env
 data/recovery.key
 data/*.sqlite
 data/*.sqlite-shm
