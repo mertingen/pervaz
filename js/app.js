@@ -3463,9 +3463,14 @@ function bind() {
     catcher.focus();
   });
   document.addEventListener('pointerdown', (event) => {
-    if (!scriptOpen) return;
-    if (event.target.closest('#script-panel, #script-open')) return;
-    setScriptOpen(false);
+    if (scriptOpen && !event.target.closest('#script-panel, #script-open')) {
+      setScriptOpen(false);
+    }
+    if (mixerPanel.classList.contains('open') && !event.target.closest('#mixer, #open-sound')) {
+      setPanel(mixerPanel, false);
+      const field = event.target.closest && event.target.closest('input, textarea, select');
+      if (started && !field) catcher.focus();
+    }
   });
   document.getElementById('backup').addEventListener('click', exportShelf);
   document.getElementById('restore').addEventListener('click', () => {
