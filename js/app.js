@@ -1,13 +1,13 @@
 'use strict';
 
-const STORAGE_KEY = 'pencere-onu-v3';
-const KIM_KEY = 'pencere-onu-kim';
 const LOCK_KEY = 'pencere-onu-kilit';
 const GUEST_KEY = 'pencere-onu-konuk';
 const CANVAS_KEY = 'pencere-onu-tablo';
 const CANVAS_LAST = 'pencere-onu-tablo-son';
 localStorage.removeItem('pencere-onu-v1');
 localStorage.removeItem('pencere-onu-v2');
+localStorage.removeItem('pencere-onu-v3');
+localStorage.removeItem('pencere-onu-kim');
 
 const catcher = document.getElementById('catcher');
 const sheet = document.getElementById('sheet');
@@ -485,12 +485,6 @@ function applyRoom(data) {
   applyVolumes(data.volumes);
 }
 
-function loadState() {
-  let data = null;
-  try { data = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (err) { data = null; }
-  applyRoom(data);
-}
-
 function roomPayload() {
   return {
     version: 3,
@@ -509,17 +503,8 @@ function roomPayload() {
   };
 }
 
-function writeLocal() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(roomPayload()));
-  } catch (err) {
-    toast('toast.full');
-  }
-}
-
 function persist() {
   savedAt = Date.now();
-  writeLocal();
   scheduleSync();
 }
 
@@ -2661,19 +2646,6 @@ function syncScene() {
   syncRainLoop();
 }
 
-function localHasWriting() {
-  return folders.length > 0 || docs.some(noteHasBody);
-}
-
-function localSavedAt() {
-  try {
-    const data = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
-    return data && Number.isFinite(data.savedAt) ? data.savedAt : 0;
-  } catch (err) {
-    return 0;
-  }
-}
-
 function showDoor(key) {
   if (!door) return;
   setDoorMode('enter');
@@ -2738,7 +2710,6 @@ function refreshRoom() {
   renderShelf();
   rollToday();
   paintLede();
-  writeLocal();
   requestAnimationFrame(() => clampLayout());
 }
 
@@ -2798,17 +2769,13 @@ async function pushRoom() {
 }
 
 async function takeRoom(name) {
-  const previous = localStorage.getItem(KIM_KEY);
   account = { name: name };
-  localStorage.setItem(KIM_KEY, name);
   sessionStorage.removeItem(GUEST_KEY);
   let room = null;
   try {
     const response = await fetch('/api/room');
     if (response.status === 401) {
       account = null;
-      if (previous) localStorage.setItem(KIM_KEY, previous);
-      else localStorage.removeItem(KIM_KEY);
       showDoor('err.closed');
       return;
     }
@@ -2835,25 +2802,11 @@ async function takeRoom(name) {
   } else if (room && Array.isArray(room.docs) && (room.docs.length || (room.folders && room.folders.length))) {
     legacy = true;
   }
-  const samePerson = !previous || previous === name;
-  const serverSaved = room && Number.isFinite(room.savedAt) ? room.savedAt : 0;
-  if (!room || room.empty) {
-    if (samePerson && localHasWriting()) await pushRoom();
-    else if (!samePerson) {
-      booting = true;
-      applyRoom(null);
-      refreshRoom();
-      booting = false;
-    }
-  } else if (!legacy && samePerson && localHasWriting() && localSavedAt() > serverSaved) {
-    await pushRoom();
-  } else {
-    booting = true;
-    applyRoom(room);
-    refreshRoom();
-    booting = false;
-    if (legacy) await pushRoom();
-  }
+  booting = true;
+  applyRoom(room && !room.empty ? room : null);
+  refreshRoom();
+  booting = false;
+  if (legacy) await pushRoom();
   showStart();
 }
 
@@ -3181,12 +3134,10 @@ async function leaveAccount() {
   sessionStorage.removeItem(LOCK_KEY);
   sessionStorage.removeItem(GUEST_KEY);
   if (shelfOpen) closeShelf();
-  localStorage.removeItem(KIM_KEY);
   booting = true;
   applyRoom(null);
   refreshRoom();
   booting = false;
-  localStorage.removeItem(STORAGE_KEY);
   started = false;
   delete document.documentElement.dataset.focus;
   showDoor();
@@ -3568,7 +3519,7 @@ function init() {
   homeVolumes = Object.assign({}, DaktiloAudio.levels);
   buildDial();
   armMantel();
-  loadState();
+  applyRoom(null);
   applyLayout();
   buildKeys();
   buildBars();
