@@ -45,8 +45,8 @@ DB_PATH = os.environ.get('ODA_DB', os.path.join(ROOT, 'data', 'oda.sqlite'))
 PEPPER_PATH = os.environ.get('ODA_RECOVERY_KEY', os.path.join(ROOT, 'data', 'recovery.key'))
 def bind_host():
     raw = os.environ.get('ODA_HOST', '127.0.0.1').strip().lower()
-    if raw == '::1':
-        return '::1'
+    if raw in ('127.0.0.1', '::1', '0.0.0.0'):
+        return raw
     return '127.0.0.1'
 
 
