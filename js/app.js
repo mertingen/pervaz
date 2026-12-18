@@ -290,7 +290,7 @@ function blankDoc() {
   return {
     id: uid(), title: '', customTitle: false, body: '', cursor: 0,
     created: Date.now(), updated: Date.now(), folderId: null, shelved: false,
-    pieceId: null, sheetNo: 1, ink: [0],
+    pieceId: null, sheetNo: 1, ink: '',
   };
 }
 
@@ -309,10 +309,20 @@ function active() {
 }
 
 function fitInk(body, raw) {
-  const count = String(body || '').split('\n').length;
-  const marks = [];
-  for (let i = 0; i < count; i++) marks.push(raw && raw[i] === 1 ? 1 : 0);
-  return marks;
+  body = String(body || '');
+  if (typeof raw === 'string') {
+    let marks = '';
+    for (let i = 0; i < raw.length && marks.length < body.length; i++) marks += raw[i] === '1' ? '1' : '0';
+    if (marks.length < body.length) marks += '0'.repeat(body.length - marks.length);
+    return marks;
+  }
+  const lines = body.split('\n');
+  let out = '';
+  for (let i = 0; i < lines.length; i++) {
+    out += ((raw && raw[i] === 1) ? '1' : '0').repeat(lines[i].length);
+    if (i < lines.length - 1) out += '0';
+  }
+  return out;
 }
 
 function normalizeDoc(doc) {
@@ -1027,17 +1037,18 @@ function pointToCursor(x, y) {
   return lineStart(index) + colWithin(lineEl, node, offset);
 }
 
-function paintLine(el, line, abs, selA, selB, red) {
+function paintLine(el, line, abs, selA, selB, marks) {
   const len = line.length;
   const a = Math.max(0, Math.min(len, selA - abs));
   const b = Math.max(0, Math.min(len, selB - abs));
   const hasSel = selA !== selB && b > a;
   const caretAt = selA === selB && selA >= abs && selA <= abs + len ? selA - abs : -1;
   const ghost = catcher.value === '' && caretAt === 0;
-  const key = line + '\n' + a + ':' + b + ':' + caretAt + (ghost ? ':h' : '') + (red ? ':r' : '') + ':' + lang;
+  const inkSlice = typeof marks === 'string' ? marks.slice(abs, abs + len) : '';
+  const key = line + '\n' + a + ':' + b + ':' + caretAt + (ghost ? ':h' : '') + ':' + inkSlice + ':' + lang;
   if (el.dataset.k === key) return;
   el.dataset.k = key;
-  el.classList.toggle('red', !!red);
+  el.classList.remove('red');
   const frag = document.createDocumentFragment();
   const add = (str, cls) => {
     if (!str) return;
@@ -1050,18 +1061,32 @@ function paintLine(el, line, abs, selA, selB, red) {
     span.textContent = str;
     frag.appendChild(span);
   };
-  if (hasSel) {
-    add(line.slice(0, a));
-    add(line.slice(a, b), 'sel');
-    add(line.slice(b));
-  } else if (caretAt >= 0) {
-    add(line.slice(0, caretAt));
-    const caret = document.createElement('span');
-    caret.className = 'caret';
-    frag.appendChild(caret);
-    add(line.slice(caretAt));
-    if (ghost) add(' ' + t('ghost'), 'ghost');
-  } else add(line);
+  let buf = '';
+  let bufCls = null;
+  const flush = () => {
+    if (!buf) return;
+    add(buf, bufCls);
+    buf = '';
+    bufCls = null;
+  };
+  const caret = () => {
+    flush();
+    const node = document.createElement('span');
+    node.className = 'caret';
+    frag.appendChild(node);
+  };
+  for (let i = 0; i < len; i++) {
+    if (caretAt === i) caret();
+    const red = inkSlice[i] === '1';
+    const sel = hasSel && i >= a && i < b;
+    const cls = (red ? 'red' : '') + (sel ? (red ? ' sel' : 'sel') : '');
+    if (buf && cls !== bufCls) flush();
+    bufCls = cls;
+    buf += line[i];
+  }
+  flush();
+  if (caretAt === len) caret();
+  if (ghost) add(' ' + t('ghost'), 'ghost');
   el.replaceChildren(frag);
 }
 
@@ -1076,44 +1101,31 @@ function render() {
     sheet.appendChild(line);
   }
   while (sheet.children.length > lines.length) sheet.lastChild.remove();
-  const marks = (active() && active().ink) || [];
+  const marks = (active() && active().ink) || '';
   let abs = 0;
   for (let i = 0; i < lines.length; i++) {
-    paintLine(sheet.children[i], lines[i], abs, selA, selB, marks[i] === 1);
+    paintLine(sheet.children[i], lines[i], abs, selA, selB, marks);
     abs += lines[i].length + 1;
   }
 }
 
 function retint(oldBody, oldMarks, newBody, red) {
-  const oldLines = oldBody.split('\n');
-  const newLines = newBody.split('\n');
-  const old = oldLines.map((_, i) => (oldMarks && oldMarks[i] === 1 ? 1 : 0));
-  const color = red ? 1 : 0;
-  if (oldBody === newBody) return old.slice(0, newLines.length);
+  oldBody = String(oldBody || '');
+  newBody = String(newBody || '');
+  const old = fitInk(oldBody, oldMarks);
+  if (oldBody === newBody) return old;
   let pre = 0;
-  while (pre < oldLines.length && pre < newLines.length && oldLines[pre] === newLines[pre]) pre++;
+  const maxPre = Math.min(oldBody.length, newBody.length);
+  while (pre < maxPre && oldBody[pre] === newBody[pre]) pre++;
   let suf = 0;
+  const maxSuf = Math.min(oldBody.length, newBody.length) - pre;
   while (
-    suf < oldLines.length - pre &&
-    suf < newLines.length - pre &&
-    oldLines[oldLines.length - 1 - suf] === newLines[newLines.length - 1 - suf]
+    suf < maxSuf &&
+    oldBody[oldBody.length - 1 - suf] === newBody[newBody.length - 1 - suf]
   ) suf++;
-  const next = new Array(newLines.length);
-  for (let i = 0; i < pre; i++) next[i] = old[i];
-  for (let i = 0; i < suf; i++) next[newLines.length - 1 - i] = old[old.length - 1 - i];
-  const grew = newBody.length > oldBody.length;
-  const midCount = newLines.length - pre - suf;
-  const oldMid = oldLines.length - pre - suf;
-  const split = grew && oldMid === 1 && (newBody.length - oldBody.length) === (midCount - 1)
-    && newLines.slice(pre, pre + midCount).join('') === oldLines[pre];
-  for (let i = 0; i < midCount; i++) {
-    if (split) next[pre + i] = i === 0 ? old[pre] : color;
-    else if (grew) next[pre + i] = color;
-    else if (oldMid === 1 && midCount === 1) next[pre] = old[pre];
-    else if (i === 0 && oldMid > 0) next[pre] = old[pre];
-    else next[pre + i] = 0;
-  }
-  return next;
+  const bit = red ? '1' : '0';
+  const mid = newBody.length - pre - suf;
+  return old.slice(0, pre) + bit.repeat(mid) + (suf ? old.slice(old.length - suf) : '');
 }
 
 function followCaret() {
