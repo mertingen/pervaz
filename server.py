@@ -9,7 +9,6 @@ import posixpath
 import re
 import secrets
 import smtplib
-import sqlite3
 import threading
 import time
 from collections import deque
@@ -61,7 +60,7 @@ PUBLIC_URL = os.environ.get('ODA_PUBLIC_URL', 'http://127.0.0.1:%s' % PORT).rstr
 SESSION_SECONDS = 30 * 24 * 60 * 60
 RESET_SECONDS = 60 * 60
 PBKDF2_ROUNDS = 200_000
-FORGOT_NOTE = 'Bu adres kayıtlıysa e-mail yola çıkar.'
+FORGOT_NOTE = 'Bu adres kayıtlıysa e-posta yola çıkar.'
 
 
 def err(code, error):
@@ -138,67 +137,6 @@ def next_id(name):
     return int(doc['n'])
 
 
-def import_sqlite():
-    path = os.path.join(ROOT, 'data', 'oda.sqlite')
-    if not os.path.isfile(path):
-        return
-    src = sqlite3.connect(path)
-    src.row_factory = sqlite3.Row
-    try:
-        rows = src.execute('SELECT * FROM users').fetchall()
-        highest = 0
-        for row in rows:
-            name_hash = row['name_hash'] or ''
-            if not name_hash:
-                folded = ' '.join((row['name'] or '').split())
-                if re.fullmatch(r'[0-9a-f]{64}', folded):
-                    name_hash = folded
-                elif folded:
-                    name_hash = hashlib.sha256(folded.encode('utf-8')).hexdigest()
-            if not name_hash:
-                continue
-            highest = max(highest, int(row['id']))
-            existing = DB.users.find_one({'name_hash': name_hash})
-            if existing:
-                user_id = existing['_id']
-            else:
-                user_id = int(row['id'])
-                user = {
-                    '_id': user_id,
-                    'name': name_hash,
-                    'name_hash': name_hash,
-                    'salt': as_bytes(row['salt']),
-                    'password_hash': as_bytes(row['password_hash']),
-                    'created': int(row['created'] or 0),
-                }
-                if row['kdf_salt']:
-                    user['kdf_salt'] = as_bytes(row['kdf_salt'])
-                if row['email']:
-                    user['email'] = row['email']
-                if row['pass_wrap']:
-                    user['pass_wrap'] = row['pass_wrap']
-                if row['recovery_wrap']:
-                    user['recovery_wrap'] = row['recovery_wrap']
-                DB.users.insert_one(user)
-            if DB.rooms.find_one({'_id': user_id}):
-                continue
-            room = src.execute('SELECT * FROM settings WHERE user_id = ?', (row['id'],)).fetchone()
-            if not room:
-                continue
-            doc = {'_id': user_id}
-            for key in (
-                'active_id', 'time', 'time_mode', 'quiet', 'backed_at', 'today_day',
-                'today_words', 'layout', 'volumes', 'script', 'saved_at', 'vault',
-            ):
-                if key in room.keys() and room[key] is not None:
-                    doc[key] = room[key]
-            DB.rooms.insert_one(doc)
-        if highest:
-            DB.counters.update_one({'_id': 'users'}, {'$max': {'n': highest}}, upsert=True)
-    finally:
-        src.close()
-
-
 def init_db():
     global CLIENT, DB
     if not MONGO_URL:
@@ -214,7 +152,6 @@ def init_db():
     )
     DB.sessions.create_index('user_id')
     DB.resets.create_index('user_id')
-    import_sqlite()
 
 
 def clean_id(value):
@@ -688,10 +625,7 @@ def user_from_token(token):
     if int(time.time()) - int(session.get('created') or 0) > SESSION_SECONDS:
         DB.sessions.delete_one({'_id': token})
         return None
-    user = DB.users.find_one({'_id': session.get('user_id')})
-    if not user:
-        return None
-    return {'id': user['_id'], 'name': user.get('name') or ''}
+    return user_row(DB.users.find_one({'_id': session.get('user_id')}))
 
 
 def open_session(user_id):
@@ -780,7 +714,7 @@ class Handler(SimpleHTTPRequestHandler):
         if candidate == data_root or candidate.startswith(data_root + os.sep):
             return MISSING
         name = os.path.basename(candidate)
-        if name.startswith('.') or name.endswith(('.py', '.sqlite', '.sqlite-wal', '.sqlite-shm', '.key', '.env', '.pem')):
+        if name.startswith('.') or name.endswith(('.py', '.key', '.env', '.pem')):
             return MISSING
         return candidate
 
@@ -870,14 +804,17 @@ class Handler(SimpleHTTPRequestHandler):
         name_hash = clean_hash(payload.get('nameHash'))
         kdf_salt = b64_bytes(payload.get('kdfSalt'), 16)
         verifier = b64_bytes(payload.get('verifier'), 32)
-        email = clean_email(payload.get('email'))
+        raw_mail = payload.get('email')
+        email = None
+        if raw_mail not in (None, ''):
+            email = clean_email(raw_mail)
+            if not email:
+                self.end_json(400, err('mailBad', 'E-posta adresi geçersiz'))
+                return
         pass_wrap = clean_vault(payload.get('passWrap'))
         data_key = b64_bytes(payload.get('dataKey'), 32)
         if not name_hash:
-            self.end_json(400, err('name', 'Adını yaz'))
-            return
-        if not email:
-            self.end_json(400, err('mail', 'E-posta adresini yaz'))
+            self.end_json(400, err('name', 'Rumuzunu yaz'))
             return
         if not kdf_salt or not verifier or not pass_wrap or not data_key:
             self.end_json(400, err('passShort', 'Parola en az 8 karakter olmalı'))
@@ -890,32 +827,37 @@ class Handler(SimpleHTTPRequestHandler):
         digest = hashlib.sha256(verifier).digest()
         now = int(time.time())
         if DB.users.find_one({'name_hash': name_hash}):
-            self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
+            self.end_json(409, err('nameTaken', 'Bu rumuz kullanılıyor'))
             return
-        if DB.users.find_one({'email': email}):
+        if email and DB.users.find_one({'email': email}):
             self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
             return
         user_id = next_id('users')
+        user_doc = {
+            '_id': user_id,
+            'name': name_hash,
+            'name_hash': name_hash,
+            'salt': kdf_salt,
+            'password_hash': digest,
+            'created': now,
+            'kdf_salt': kdf_salt,
+            'pass_wrap': store_wrap(pass_wrap),
+            'recovery_wrap': recovery,
+        }
+        if email:
+            user_doc['email'] = email
         try:
-            DB.users.insert_one({
-                '_id': user_id,
-                'name': name_hash,
-                'name_hash': name_hash,
-                'salt': kdf_salt,
-                'password_hash': digest,
-                'created': now,
-                'kdf_salt': kdf_salt,
-                'email': email,
-                'pass_wrap': store_wrap(pass_wrap),
-                'recovery_wrap': recovery,
-            })
+            DB.users.insert_one(user_doc)
         except DuplicateKeyError as err:
             if 'email' in str(err).lower():
                 self.end_json(409, err('mailTaken', 'Bu e-posta kullanılıyor'))
             else:
-                self.end_json(409, err('nameTaken', 'Bu ad kullanılıyor'))
+                self.end_json(409, err('nameTaken', 'Bu rumuz kullanılıyor'))
             return
-        self.end_json(200, {'ok': True}, cookie=open_session(user_id))
+        body = {'ok': True}
+        if not email:
+            body['needsEmail'] = True
+        self.end_json(200, body, cookie=open_session(user_id))
 
     def account_salt(self):
         payload = self.read_json()
@@ -923,7 +865,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
         name_hash = clean_hash(payload.get('nameHash')) if isinstance(payload, dict) else None
         if not name_hash:
-            self.end_json(400, err('name', 'Adını yaz'))
+            self.end_json(400, err('name', 'Rumuzunu yaz'))
             return
         row = user_row(DB.users.find_one({'name_hash': name_hash}))
         if row and row['kdf_salt']:
@@ -1005,8 +947,8 @@ class Handler(SimpleHTTPRequestHandler):
         wrap = wrap_blob(fresh['pass_wrap']) if fresh else None
         if wrap:
             body['passWrap'] = wrap
-        if not fresh or not fresh['email']:
-            body['needsEmail'] = True
+        if fresh and fresh['email']:
+            body['email'] = fresh['email']
         if email_error:
             body['emailError'] = 'Bu e-posta kullanılıyor'
             body['emailErrorCode'] = email_error
@@ -1095,7 +1037,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
             return
         if row['name_hash'] != name_hash:
-            self.end_json(400, err('nameMismatch', 'Bu ad, bağlantıdaki hesapla eşleşmiyor'))
+            self.end_json(400, err('nameMismatch', 'Bu rumuz, bağlantıdaki hesapla eşleşmiyor'))
             return
         DB.users.update_one({'_id': row['user_id']}, {'$set': {
             'kdf_salt': kdf_salt,
@@ -1189,11 +1131,11 @@ class Handler(SimpleHTTPRequestHandler):
     def me(self):
         if self.limited('me:' + self.client_ip(), 90, 60):
             return
-        user = self.current_user()
-        if not user:
+        row = user_from_token(self.token())
+        if not row:
             self.end_json(401, err('noSession', 'Oturum açık değil'))
             return
-        self.end_json(200, {'ok': True})
+        self.end_json(200, {'ok': True, 'email': row.get('email') or ''})
 
     def read_room(self):
         if self.limited('room-read:' + self.client_ip(), 90, 60):

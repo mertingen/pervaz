@@ -52,9 +52,11 @@ const booksLow = document.getElementById('books-low');
 const door = document.getElementById('door');
 const doorMain = document.getElementById('door-main');
 const doorName = document.getElementById('door-name');
-const doorMail = document.getElementById('door-mail');
 const doorPass = document.getElementById('door-pass');
 const doorNote = document.getElementById('door-note');
+const doorForgotPanel = document.getElementById('door-forgot-panel');
+const doorForgotMail = document.getElementById('door-forgot-mail');
+const doorForgotNote = document.getElementById('door-forgot-note');
 const doorReset = document.getElementById('door-reset');
 const doorResetName = document.getElementById('door-reset-name');
 const doorNew = document.getElementById('door-new');
@@ -64,6 +66,10 @@ const doorMailAsk = document.getElementById('door-mail-ask');
 const doorMailAdd = document.getElementById('door-mail-add');
 const doorMailNote = document.getElementById('door-mail-note');
 const startHint = document.getElementById('start-hint');
+const accountBox = document.getElementById('account');
+const accountToggle = document.getElementById('account-toggle');
+const accountMenu = document.getElementById('account-menu');
+const accountMailBtn = document.getElementById('account-mail');
 const logoutBtn = document.getElementById('logout');
 const canvasHang = document.getElementById('canvas-hang');
 const canvasImg = document.getElementById('canvas-img');
@@ -122,6 +128,7 @@ const pageAdds = [];
 let undoPack = null;
 let undoTimer = 0;
 let account = null;
+let mailFromRoom = false;
 let dataKey = null;
 let gate = true;
 let resetToken = '';
@@ -273,6 +280,7 @@ async function unwrapKey(wrap, kekBytes) {
 
 function setDoorMode(mode) {
   if (doorMain) doorMain.hidden = mode !== 'enter';
+  if (doorForgotPanel) doorForgotPanel.hidden = mode !== 'forgot';
   if (doorReset) doorReset.hidden = mode !== 'reset';
   if (doorMailAsk) doorMailAsk.hidden = mode !== 'mail';
 }
@@ -282,7 +290,9 @@ function openVeil() {
   veil.inert = false;
   veil.removeAttribute('aria-hidden');
   if (startHint) startHint.hidden = true;
-  if (logoutBtn) logoutBtn.hidden = true;
+  closeAccountMenu();
+  if (accountBox) accountBox.hidden = true;
+  delete document.documentElement.dataset.signed;
   if (door) door.hidden = false;
 }
 
@@ -557,7 +567,40 @@ function clampDesk(el, pos) {
   };
 }
 
+function phoneLayout() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  return w <= 960 || (w <= 1180 && h <= 540);
+}
+
+function fitPhone() {
+  const root = document.documentElement;
+  if (!phoneLayout()) {
+    root.style.removeProperty('--bar-h');
+    root.style.removeProperty('--kb');
+    delete root.dataset.kb;
+    if (machine) machine.title = t('drag');
+    return;
+  }
+  const bar = document.getElementById('topbar');
+  if (bar) root.style.setProperty('--bar-h', bar.offsetHeight + 'px');
+  const view = window.visualViewport;
+  const inset = view ? Math.max(0, window.innerHeight - view.height - view.offsetTop) : 0;
+  if (inset > 120) {
+    root.style.setProperty('--kb', Math.round(inset) + 'px');
+    root.dataset.kb = '1';
+  } else {
+    root.style.removeProperty('--kb');
+    delete root.dataset.kb;
+  }
+  if (machine) machine.removeAttribute('title');
+}
+
 function clampMachine(x) {
+  if (phoneLayout()) {
+    document.documentElement.style.setProperty('--machine-x', '0px');
+    return x;
+  }
   document.documentElement.style.setProperty('--machine-x', x + 'px');
   const rect = machine.getBoundingClientRect();
   let next = x;
@@ -615,6 +658,7 @@ function bindPieceDrag(el) {
 function bindMachineDrag() {
   const stage = document.getElementById('stage');
   machine.addEventListener('pointerdown', (event) => {
+    if (phoneLayout()) return;
     if (event.button !== 0) return;
     if (event.target.closest('.key, #paper-window, #leaves, #script-panel, #script-open, button, a, input, textarea')) return;
     event.preventDefault();
@@ -2654,6 +2698,14 @@ function showDoor(key) {
   if (doorName) doorName.focus();
 }
 
+function showForgot(key) {
+  if (!door) return;
+  setDoorMode('forgot');
+  say(doorForgotNote, key || '');
+  openVeil();
+  if (doorForgotMail) doorForgotMail.focus();
+}
+
 function showReset(key) {
   if (!door) return;
   setDoorMode('reset');
@@ -2662,18 +2714,64 @@ function showReset(key) {
   if (doorResetName) doorResetName.focus();
 }
 
-function showMailAsk(key) {
+function showMailAsk(key, fromRoom) {
   if (!door) return;
+  mailFromRoom = !!fromRoom;
   setDoorMode('mail');
   say(doorMailNote, key || '');
+  const skip = document.getElementById('door-mail-skip');
+  if (skip) {
+    const label = mailFromRoom ? 'door.close' : 'door.skip';
+    skip.setAttribute('data-i18n', label);
+    skip.textContent = t(label);
+  }
+  if (doorMailAdd) doorMailAdd.value = mailFromRoom && account ? (account.email || '') : '';
   openVeil();
   if (doorMailAdd) doorMailAdd.focus();
+}
+
+function closeMailToRoom() {
+  mailFromRoom = false;
+  if (doorMailAdd) doorMailAdd.value = '';
+  say(doorMailNote, '');
+  if (door) door.hidden = true;
+  if (started) {
+    veil.classList.add('hide');
+    veil.inert = true;
+    veil.setAttribute('aria-hidden', 'true');
+    if (startHint) startHint.hidden = true;
+  } else if (startHint) {
+    startHint.hidden = false;
+  }
+  paintAccount();
+}
+
+function closeAccountMenu() {
+  if (accountMenu) accountMenu.hidden = true;
+  if (accountToggle) accountToggle.setAttribute('aria-expanded', 'false');
+}
+
+function paintAccount() {
+  const signed = !!(account && account.name);
+  const guest = sessionStorage.getItem(GUEST_KEY) === '1';
+  if (accountBox) accountBox.hidden = !signed && !guest;
+  if (signed || guest) document.documentElement.dataset.signed = '1';
+  else delete document.documentElement.dataset.signed;
+  if (!accountToggle) return;
+  if (signed) {
+    accountToggle.textContent = account.name;
+    accountToggle.setAttribute('aria-haspopup', 'menu');
+    return;
+  }
+  closeAccountMenu();
+  accountToggle.removeAttribute('aria-haspopup');
+  accountToggle.textContent = t('logout');
 }
 
 function showStart() {
   if (door) door.hidden = true;
   if (startHint) startHint.hidden = false;
-  if (logoutBtn) logoutBtn.hidden = !account && sessionStorage.getItem(GUEST_KEY) !== '1';
+  paintAccount();
 }
 
 function paintLede() {
@@ -2696,10 +2794,15 @@ function refreshLanguage() {
   paintBackup();
   paintBookcase();
   paintMantel();
+  paintAccount();
   if (canvasPiece) {
     showCanvas(canvasPiece);
     fillCanvasCopy();
   }
+  requestAnimationFrame(() => {
+    fitPhone();
+    sizeRain();
+  });
 }
 
 function refreshRoom() {
@@ -2769,7 +2872,14 @@ async function pushRoom() {
 }
 
 async function takeRoom(name) {
-  account = { name: name };
+  account = { name: name, email: '' };
+  try {
+    const who = await fetch('/api/me');
+    if (who.ok) {
+      const body = await who.json();
+      account.email = body.email || '';
+    }
+  } catch (err) { /* rumuz yine görünür */ }
   sessionStorage.removeItem(GUEST_KEY);
   let room = null;
   try {
@@ -2813,20 +2923,10 @@ async function takeRoom(name) {
 async function enterAccount(path) {
   const name = accountName(doorName.value);
   const password = doorPass.value;
-  const typedMail = doorMail ? doorMail.value.trim() : '';
-  const mail = accountMail(typedMail);
   const joining = path === '/api/register';
   say(doorNote, '');
   if (!name) {
     say(doorNote, 'err.name');
-    return;
-  }
-  if (joining && !mail) {
-    say(doorNote, typedMail ? 'err.mailBad' : 'err.mail');
-    return;
-  }
-  if (!joining && typedMail && !mail) {
-    say(doorNote, 'err.mailBad');
     return;
   }
   if (!password || password.length < 8) {
@@ -2872,7 +2972,6 @@ async function enterAccount(path) {
     kdfSalt: bytesToB64(salt),
     verifier: bytesToB64(keys.verifier),
   };
-  if (mail) body.email = mail;
   if (saltInfo.legacy) body.password = password;
   if (joining || saltInfo.legacy) {
     try {
@@ -2924,7 +3023,7 @@ async function enterAccount(path) {
   if (data.needsEmail) {
     pendingName = name;
     pendingKey = keyBytes;
-    showMailAsk(data.emailErrorCode ? 'err.' + data.emailErrorCode : '');
+    showMailAsk(data.emailErrorCode ? 'err.' + data.emailErrorCode : '', false);
     return;
   }
   await holdLock(name, keyBytes);
@@ -2932,11 +3031,11 @@ async function enterAccount(path) {
 }
 
 async function forgotPassword() {
-  const typed = doorMail ? doorMail.value.trim() : '';
+  const typed = doorForgotMail ? doorForgotMail.value.trim() : '';
   const mail = accountMail(typed);
-  say(doorNote, '');
+  say(doorForgotNote, '');
   if (!mail) {
-    say(doorNote, typed ? 'err.mailBad' : 'err.mail');
+    say(doorForgotNote, typed ? 'err.mailBad' : 'err.mail');
     return;
   }
   let response = null;
@@ -2947,16 +3046,16 @@ async function forgotPassword() {
       body: JSON.stringify({ email: mail, lang: lang }),
     });
   } catch (err) {
-    say(doorNote, 'err.offline');
+    say(doorForgotNote, 'err.offline');
     return;
   }
   let data = {};
   try { data = await response.json(); } catch (err) { data = {}; }
   if (!response.ok) {
-    sayApi(doorNote, data, 'err.mailFail');
+    sayApi(doorForgotNote, data, 'err.mailFail');
     return;
   }
-  say(doorNote, 'forgot.sent');
+  say(doorForgotNote, 'forgot.sent');
 }
 
 async function openReset(token) {
@@ -3067,6 +3166,20 @@ function leaveReset() {
   showDoor();
 }
 
+function toggleAccountMenu() {
+  if (!account) {
+    leaveAccount();
+    return;
+  }
+  const open = !!(accountMenu && accountMenu.hidden);
+  if (!open) {
+    closeAccountMenu();
+    return;
+  }
+  if (accountMenu) accountMenu.hidden = false;
+  if (accountToggle) accountToggle.setAttribute('aria-expanded', 'true');
+}
+
 async function saveAskedMail(skip) {
   if (!skip) {
     const typed = doorMailAdd ? doorMailAdd.value.trim() : '';
@@ -3092,6 +3205,11 @@ async function saveAskedMail(skip) {
       sayApi(doorMailNote, data, 'err.mailSave');
       return;
     }
+    if (account) account.email = mail;
+  }
+  if (mailFromRoom) {
+    closeMailToRoom();
+    return;
   }
   const name = pendingName;
   const keyBytes = pendingKey;
@@ -3200,16 +3318,28 @@ function bind() {
         saveAskedMail(false);
         return;
       }
+      if (doorForgotPanel && !doorForgotPanel.hidden) {
+        forgotPassword();
+        return;
+      }
       enterAccount('/api/login');
     });
     document.getElementById('door-join').addEventListener('click', () => enterAccount('/api/register'));
     document.getElementById('door-guest').addEventListener('click', () => enterGuest());
-    document.getElementById('door-forgot').addEventListener('click', () => forgotPassword());
+    document.getElementById('door-forgot').addEventListener('click', () => showForgot());
+    document.getElementById('door-forgot-back').addEventListener('click', () => showDoor());
     document.getElementById('door-reset-back').addEventListener('click', () => leaveReset());
     document.getElementById('door-mail-save').addEventListener('click', () => saveAskedMail(false));
     document.getElementById('door-mail-skip').addEventListener('click', () => saveAskedMail(true));
   }
+  if (accountToggle) accountToggle.addEventListener('click', () => toggleAccountMenu());
+  if (accountMailBtn) accountMailBtn.addEventListener('click', () => showMailAsk('', true));
   if (logoutBtn) logoutBtn.addEventListener('click', () => leaveAccount());
+  document.addEventListener('pointerdown', (event) => {
+    if (!accountBox || accountBox.hidden || !accountMenu || accountMenu.hidden) return;
+    if (accountBox.contains(event.target)) return;
+    closeAccountMenu();
+  });
   const langBox = document.getElementById('lang');
   if (langBox) {
     langBox.addEventListener('click', (event) => {
@@ -3219,6 +3349,11 @@ function bind() {
     });
   }
   window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && accountMenu && !accountMenu.hidden) {
+      event.preventDefault();
+      closeAccountMenu();
+      return;
+    }
     if (door && !door.hidden) return;
     if (canvasModal && !canvasModal.hidden) {
       if (event.key === 'Escape') {
@@ -3494,10 +3629,15 @@ function bind() {
     if (!document.hidden) paintMantel();
   });
   window.addEventListener('resize', () => {
+    fitPhone();
     sizeRain();
     clampLayout();
     if (!booting) persist();
   });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', fitPhone);
+    window.visualViewport.addEventListener('scroll', fitPhone);
+  }
   let lastPointer = null;
   document.addEventListener('pointermove', (event) => {
     if (!document.documentElement.dataset.writing) {
@@ -3515,6 +3655,7 @@ function bind() {
 }
 
 function init() {
+  fitPhone();
   rainCtx = rain.getContext('2d');
   homeVolumes = Object.assign({}, DaktiloAudio.levels);
   buildDial();
@@ -3539,6 +3680,7 @@ function init() {
   rollToday();
   armClock();
   requestAnimationFrame(() => {
+    fitPhone();
     clampLayout();
     sizeRain();
     syncScene();
@@ -3547,6 +3689,8 @@ function init() {
     document.fonts.ready.then(() => {
       render();
       followCaret();
+      fitPhone();
+      sizeRain();
     });
   }
   refreshLanguage();

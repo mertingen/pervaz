@@ -5,6 +5,3 @@ __pycache__/
 data/smtp.env
 data/mongo.env
 data/recovery.key
-data/*.sqlite
-data/*.sqlite-shm
-data/*.sqlite-wal
