@@ -21,7 +21,6 @@ const titleInput = document.getElementById('title');
 const statsEl = document.getElementById('stats');
 const saveEl = document.getElementById('save-state');
 const toastEl = document.getElementById('toast');
-const mixerPanel = document.getElementById('mixer');
 const folderRow = document.getElementById('folder-row');
 const folderPages = document.getElementById('folder-pages');
 const folderBay = document.getElementById('folder-bay');
@@ -30,7 +29,9 @@ const drawerBar = document.getElementById('drawer-bar');
 const looseRow = document.getElementById('loose-row');
 const placeCard = document.getElementById('place-card');
 const shelfConfirm = document.getElementById('shelf-confirm');
-const soundBtn = document.getElementById('open-sound');
+const soundOpenBtn = document.getElementById('sound-open');
+const soundPop = document.getElementById('sound-pop');
+const soundLevel = document.getElementById('sound-level');
 const bellEl = document.getElementById('bell');
 const leverEl = document.getElementById('lever');
 const knobL = document.getElementById('knob-l');
@@ -38,8 +39,6 @@ const knobR = document.getElementById('knob-r');
 const probe = document.getElementById('probe');
 const rain = document.getElementById('rain');
 const stars = document.getElementById('stars');
-const presetsEl = document.getElementById('presets');
-const slidersEl = document.getElementById('sliders');
 const machine = document.getElementById('machine');
 const todayEl = document.getElementById('today');
 const shelfSearch = document.getElementById('shelf-search');
@@ -92,9 +91,17 @@ let folders = [];
 let activeId = null;
 let openFolderId = null;
 let time = 'aksam';
+let weather = storedWeather();
+let weatherOpen = false;
+let timeOpen = false;
+let soundOpen = false;
 let started = false;
 let booting = true;
 let pin = true;
+let selAnchor = 0;
+let paperDrag = null;
+let editCut = false;
+let paperClicks = { t: 0, pos: -1, n: 0 };
 let stickyShift = false;
 let typingForward = false;
 let bellArmed = true;
@@ -110,10 +117,8 @@ let rainOn = false;
 let rainCtx = null;
 let timeMode = 'manual';
 let layout = { machineX: 0, cup: null, mantel: null };
-let quiet = false;
 let backedAt = null;
 let backupNoted = false;
-let writingAt = 0;
 let today = { day: '', words: 0 };
 let renamingId = null;
 let moveId = null;
@@ -125,6 +130,10 @@ let droppedAt = 0;
 let shelfOpen = false;
 let canvasPiece = null;
 const pageAdds = [];
+let flowing = false;
+let flowWait = 0;
+let flowTimer = 0;
+let composing = false;
 let undoPack = null;
 let undoTimer = 0;
 let account = null;
@@ -148,29 +157,6 @@ const ROWS = [
   { indent: 16, keys: ['q', 'w', 'e', 'r', 't', 'y', 'u', 'ı', 'o', 'p', 'ğ', 'ü'] },
   { indent: 26, keys: ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'ş', 'i', ','] },
   { indent: 40, keys: ['z', 'x', 'c', 'v', 'b', 'n', 'm', 'ö', 'ç', '.'] },
-];
-
-const PRESETS = [
-  ['sessiz', 'Sessiz', { rain: 0, forest: 0, ocean: 0, fire: 0, cafe: 0, white: 0, pink: 0, brown: 0 }],
-  ['yagmur', 'Yağmur', { rain: 0.62, forest: 0.12, ocean: 0, fire: 0, cafe: 0, white: 0, pink: 0, brown: 0 }],
-  ['orman', 'Orman', { rain: 0, forest: 0.62, ocean: 0, fire: 0, cafe: 0, white: 0, pink: 0, brown: 0 }],
-  ['deniz', 'Deniz', { rain: 0, forest: 0, ocean: 0.58, fire: 0, cafe: 0, white: 0, pink: 0, brown: 0.08 }],
-  ['somine', 'Şömine', { rain: 0.12, forest: 0, ocean: 0, fire: 0.6, cafe: 0, white: 0, pink: 0, brown: 0 }],
-  ['kafe', 'Kafe', { rain: 0, forest: 0, ocean: 0, fire: 0, cafe: 0.5, white: 0, pink: 0.1, brown: 0 }],
-  ['odak', 'Odak', { rain: 0, forest: 0, ocean: 0, fire: 0, cafe: 0, white: 0, pink: 0, brown: 0.4 }],
-];
-
-const SLIDERS = [
-  ['daktilo', 'Daktilo'],
-  ['master', 'Oda şiddeti'],
-  ['rain', 'Yağmur'],
-  ['forest', 'Orman'],
-  ['ocean', 'Deniz'],
-  ['fire', 'Şömine'],
-  ['cafe', 'Kafe'],
-  ['white', 'Beyaz gürültü'],
-  ['pink', 'Pembe gürültü'],
-  ['brown', 'Kahverengi gürültü'],
 ];
 
 function uid() {
@@ -300,7 +286,7 @@ function blankDoc() {
   return {
     id: uid(), title: '', customTitle: false, body: '', cursor: 0,
     created: Date.now(), updated: Date.now(), folderId: null, shelved: false,
-    pieceId: null, sheetNo: 1, ink: '',
+    pieceId: null, sheetNo: 1, ink: '', flowed: false,
   };
 }
 
@@ -355,6 +341,7 @@ function normalizeDoc(doc) {
     pieceId: typeof doc.pieceId === 'string' && doc.pieceId ? doc.pieceId : null,
     sheetNo: Number.isFinite(doc.sheetNo) && doc.sheetNo > 0 ? Math.floor(doc.sheetNo) : 1,
     ink: fitInk(doc.body, doc.ink),
+    flowed: doc.flowed === true,
   };
 }
 
@@ -412,10 +399,82 @@ function clockTime(date) {
 }
 
 function applyVolumes(volumes) {
-  if (!volumes) return;
-  Object.keys(volumes).forEach((name) => {
-    if (typeof volumes[name] === 'number') DaktiloAudio.set(name, volumes[name]);
+  if (!volumes || typeof volumes.daktilo !== 'number') return;
+  DaktiloAudio.set('daktilo', volumes.daktilo);
+  paintSound();
+}
+
+function paintSound() {
+  if (!soundLevel) return;
+  const value = Math.round((DaktiloAudio.levels.daktilo || 0) * 100);
+  soundLevel.value = String(value);
+  if (soundOpenBtn) soundOpenBtn.classList.toggle('is-off', value < 1);
+}
+
+function setSoundOpen(on) {
+  soundOpen = !!on;
+  if (soundPop) soundPop.hidden = !soundOpen;
+  if (soundOpenBtn) soundOpenBtn.setAttribute('aria-expanded', soundOpen ? 'true' : 'false');
+}
+
+function knownWeather(value) {
+  return value === 'acik' || value === 'yagmur' || value === 'kar';
+}
+
+function storedWeather() {
+  try {
+    const saved = localStorage.getItem('pencere-onu-hava');
+    if (knownWeather(saved)) return saved;
+  } catch (err) { /* gizli sekme */ }
+  return 'acik';
+}
+
+function rememberWeather() {
+  try { localStorage.setItem('pencere-onu-hava', weather); } catch (err) { /* gizli sekme */ }
+}
+
+function weatherKey(name) {
+  if (name === 'kar') return 'weather.snow';
+  if (name === 'yagmur') return 'weather.rain';
+  return 'weather.clear';
+}
+
+function paintWeather() {
+  document.documentElement.dataset.weather = weather;
+  document.documentElement.dataset.raining = weather === 'yagmur' ? '1' : '0';
+  const label = document.getElementById('weather-label');
+  if (label) {
+    const key = weatherKey(weather);
+    label.setAttribute('data-i18n', key);
+    label.textContent = t(key);
+  }
+  const toggle = document.getElementById('weather-toggle');
+  if (toggle) {
+    toggle.querySelectorAll('svg[data-mark]').forEach((icon) => {
+      icon.hidden = icon.dataset.mark !== weather;
+    });
+  }
+  document.querySelectorAll('#weather-menu button[data-weather]').forEach((button) => {
+    button.setAttribute('aria-checked', button.dataset.weather === weather ? 'true' : 'false');
   });
+}
+
+function setWeatherOpen(on) {
+  weatherOpen = !!on;
+  const menu = document.getElementById('weather-menu');
+  const toggle = document.getElementById('weather-toggle');
+  if (menu) menu.hidden = !weatherOpen;
+  if (toggle) toggle.setAttribute('aria-expanded', weatherOpen ? 'true' : 'false');
+  if (weatherOpen) setTimeOpen(false);
+}
+
+function setWeather(next) {
+  weather = knownWeather(next) ? next : 'acik';
+  drops.length = 0;
+  rememberWeather();
+  paintWeather();
+  syncWeatherLoop();
+  if (!booting) scheduleSave();
 }
 
 function normalizeScript(raw) {
@@ -452,6 +511,12 @@ function setScript(key, value) {
   script = Object.assign({}, script, { [key]: value });
   applyScript();
   if (!booting) persist();
+  if (key === 'font' || key === 'size' || key === 'leading' || key === 'measure') {
+    const doc = active();
+    render();
+    flowPiece(doc, catcher.selectionStart || 0, catcher.selectionEnd || 0, true);
+    followCaret();
+  }
 }
 
 function setScriptOpen(on) {
@@ -474,9 +539,9 @@ function applyRoom(data) {
     folders = [];
     activeId = docs[0].id;
     today = { day: dayKey(), words: 0 };
-    quiet = false;
     backedAt = null;
     if (homeVolumes) applyVolumes(homeVolumes);
+    weather = data && knownWeather(data.weather) ? data.weather : weather;
     return;
   }
   docs = data.docs.map(normalizeDoc).filter(Boolean);
@@ -490,8 +555,8 @@ function applyRoom(data) {
   const savedDay = data.today && typeof data.today.day === 'string' ? data.today.day : '';
   const savedWords = data.today && Number.isFinite(data.today.words) ? Math.max(0, Math.floor(data.today.words)) : 0;
   today = savedDay === dayKey() ? { day: savedDay, words: savedWords } : { day: dayKey(), words: 0 };
-  quiet = data.quiet === true;
   backedAt = Number.isFinite(data.backedAt) ? data.backedAt : null;
+  if (knownWeather(data.weather)) weather = data.weather;
   applyVolumes(data.volumes);
 }
 
@@ -501,12 +566,12 @@ function roomPayload() {
     activeId,
     time,
     timeMode,
-    quiet,
     backedAt,
     today,
     layout,
     savedAt,
     volumes: Object.assign({}, DaktiloAudio.levels),
+    weather,
     script,
     folders,
     docs,
@@ -573,27 +638,64 @@ function phoneLayout() {
   return w <= 960 || (w <= 1180 && h <= 540);
 }
 
+let phoneKeyboard = false;
+let phoneBaseW = 0;
+let phoneBaseH = 0;
+
+function setDragHint(show) {
+  if (machine) machine.removeAttribute('title');
+  ['roller-wrap', 'basket'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (show) el.title = t('drag');
+    else el.removeAttribute('title');
+  });
+}
+
 function fitPhone() {
   const root = document.documentElement;
   if (!phoneLayout()) {
+    phoneKeyboard = false;
+    phoneBaseW = 0;
+    phoneBaseH = 0;
     root.style.removeProperty('--bar-h');
     root.style.removeProperty('--kb');
     delete root.dataset.kb;
-    if (machine) machine.title = t('drag');
+    setDragHint(true);
     return;
   }
   const bar = document.getElementById('topbar');
   if (bar) root.style.setProperty('--bar-h', bar.offsetHeight + 'px');
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  if (!phoneBaseW || Math.abs(w - phoneBaseW) > 120) {
+    phoneBaseW = w;
+    phoneBaseH = h;
+    phoneKeyboard = false;
+  } else if (h > phoneBaseH) phoneBaseH = h;
   const view = window.visualViewport;
-  const inset = view ? Math.max(0, window.innerHeight - view.height - view.offsetTop) : 0;
-  if (inset > 120) {
-    root.style.setProperty('--kb', Math.round(inset) + 'px');
-    root.dataset.kb = '1';
-  } else {
+  const vvShort = view ? Math.max(0, h - view.height) : 0;
+  const layoutDrop = Math.max(0, phoneBaseH - h);
+  const signal = Math.max(vvShort, layoutDrop);
+  if (signal > 160) phoneKeyboard = true;
+  else if (signal < 70) phoneKeyboard = false;
+  if (!phoneKeyboard) {
     root.style.removeProperty('--kb');
     delete root.dataset.kb;
+    setDragHint(false);
+    return;
   }
-  if (machine) machine.removeAttribute('title');
+  root.dataset.kb = '1';
+  const stage = document.getElementById('stage');
+  let overlap = 0;
+  if (stage && view) {
+    const raw = root.style.getPropertyValue('--kb');
+    const current = raw ? parseFloat(raw) || 0 : 0;
+    overlap = stage.getBoundingClientRect().bottom + current - view.height;
+  }
+  if (overlap > 80 && overlap < h * 0.72) root.style.setProperty('--kb', Math.round(overlap) + 'px');
+  else root.style.removeProperty('--kb');
+  setDragHint(false);
 }
 
 function clampMachine(x) {
@@ -660,7 +762,11 @@ function bindMachineDrag() {
   machine.addEventListener('pointerdown', (event) => {
     if (phoneLayout()) return;
     if (event.button !== 0) return;
-    if (event.target.closest('.key, #paper-window, #leaves, #script-panel, #script-open, button, a, input, textarea')) return;
+    if (paperDrag) return;
+    const onPage = event.composedPath().some((node) => (
+      node.nodeType === 1 && node.closest('.key, #paper-window, #leaves, #script-panel, #script-open, button, a, input, textarea')
+    ));
+    if (onPage) return;
     event.preventDefault();
     const origin = layout.machineX;
     const startX = event.clientX;
@@ -853,10 +959,18 @@ function addKey(parent, char, label, opts) {
   button.tabIndex = -1;
   button.textContent = label;
   if (opts.label) button.setAttribute('aria-label', opts.label);
-  button.addEventListener('pointerdown', (event) => {
+  let stamp = 0;
+  const press = (event) => {
+    try { DaktiloAudio.start(); } catch (err) { /* a locked phone stays quiet */ }
     event.preventDefault();
+    const now = event.timeStamp || performance.now();
+    if (now - stamp < 80) return;
+    stamp = now;
     onVirtualKey(char);
-  });
+  };
+  button.addEventListener('pointerdown', press);
+  button.addEventListener('touchstart', press, { passive: false });
+  button.addEventListener('touchend', (event) => event.preventDefault(), { passive: false });
   parent.appendChild(button);
   rememberKey(char, button);
   return button;
@@ -914,94 +1028,6 @@ function buildStars() {
   stars.appendChild(frag);
 }
 
-function sliderByName(name) {
-  return slidersEl.querySelector('input[data-name="' + name + '"]');
-}
-
-function paintSlider(name) {
-  const input = sliderByName(name);
-  if (!input) return;
-  const value = Math.round((DaktiloAudio.levels[name] || 0) * 100);
-  input.value = String(value);
-  const output = input.parentElement.querySelector('output');
-  if (output) output.textContent = String(value);
-}
-
-function markPreset() {
-  const levels = DaktiloAudio.levels;
-  let found = '';
-  PRESETS.forEach((preset) => {
-    const values = preset[2];
-    const same = Object.keys(values).every((name) => Math.abs((levels[name] || 0) - values[name]) < 0.025);
-    if (same) found = preset[0];
-  });
-  presetsEl.querySelectorAll('button').forEach((button) => {
-    button.classList.toggle('on', button.dataset.preset === found);
-  });
-}
-
-function setVolume(name, value) {
-  DaktiloAudio.set(name, value);
-  paintSlider(name);
-  markPreset();
-  syncScene();
-  scheduleSave();
-}
-
-function applyPreset(values) {
-  Object.keys(values).forEach((name) => DaktiloAudio.set(name, values[name]));
-  SLIDERS.forEach((slider) => paintSlider(slider[0]));
-  markPreset();
-  syncScene();
-  scheduleSave();
-}
-
-function buildMixer() {
-  PRESETS.forEach((preset) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.preset = preset[0];
-    button.setAttribute('data-i18n', 'preset.' + preset[0]);
-    button.textContent = t('preset.' + preset[0]);
-    button.addEventListener('click', () => {
-      applyPreset(preset[2]);
-      catcher.focus();
-    });
-    presetsEl.appendChild(button);
-  });
-  SLIDERS.forEach((slider) => {
-    if (slider[0] === 'rain') {
-      const rule = document.createElement('div');
-      rule.className = 'divline';
-      slidersEl.appendChild(rule);
-    }
-    const row = document.createElement('div');
-    row.className = 'slider';
-    const label = document.createElement('label');
-    label.setAttribute('data-i18n', 'slider.' + slider[0]);
-    label.textContent = t('slider.' + slider[0]);
-    const output = document.createElement('output');
-    const input = document.createElement('input');
-    input.type = 'range';
-    input.min = '0';
-    input.max = '100';
-    input.dataset.name = slider[0];
-    label.htmlFor = '';
-    input.addEventListener('input', () => {
-      output.textContent = input.value;
-      DaktiloAudio.set(slider[0], Number(input.value) / 100);
-      markPreset();
-      syncScene();
-      scheduleSave();
-    });
-    input.addEventListener('change', () => catcher.focus());
-    row.append(label, output, input);
-    slidersEl.appendChild(row);
-    paintSlider(slider[0]);
-  });
-  markPreset();
-}
-
 function textLen(node) {
   if (!node) return 0;
   if (node.nodeType === 3) return node.data.length;
@@ -1046,6 +1072,169 @@ function colWithin(lineEl, node, offset) {
   return col;
 }
 
+function cursorFromPoint(x, y) {
+  const direct = pointToCursor(x, y);
+  const len = catcher.value.length;
+  if (direct != null) return Math.max(0, Math.min(direct, len));
+  const lines = sheet.children;
+  if (!lines.length) return 0;
+  let chosen = lines.length - 1;
+  for (let i = 0; i < lines.length; i++) {
+    const rect = lines[i].getBoundingClientRect();
+    if (y <= rect.bottom) {
+      chosen = i;
+      break;
+    }
+  }
+  const rect = lines[chosen].getBoundingClientRect();
+  if (y < rect.top - 2 && chosen === 0) return 0;
+  const parts = catcher.value.split('\n');
+  const lineText = parts[chosen] || '';
+  const start = lineStart(chosen);
+  if (x <= rect.left + 1) return start;
+  return start + lineText.length;
+}
+
+function setPaperRange(anchor, focusPos) {
+  const len = catcher.value.length;
+  const a = Math.max(0, Math.min(anchor, len));
+  const b = Math.max(0, Math.min(focusPos, len));
+  selAnchor = a;
+  const start = Math.min(a, b);
+  const end = Math.max(a, b);
+  if (catcher.selectionStart !== start || catcher.selectionEnd !== end) {
+    try { catcher.setSelectionRange(start, end); } catch (err) { /* the field can be mid-focus */ }
+  }
+  render();
+}
+
+function isWordChar(ch) {
+  return /[\p{L}\p{N}'’\-]/u.test(ch);
+}
+
+function selectWord(pos) {
+  const text = catcher.value;
+  let i = Math.max(0, Math.min(pos, text.length));
+  if (i > 0 && (i === text.length || !isWordChar(text[i]))) i--;
+  if (i < 0 || i >= text.length || !isWordChar(text[i])) return;
+  let a = i;
+  let b = i + 1;
+  while (a > 0 && isWordChar(text[a - 1])) a--;
+  while (b < text.length && isWordChar(text[b])) b++;
+  setPaperRange(a, b);
+}
+
+function selectLine(pos) {
+  const text = catcher.value;
+  const p = Math.max(0, Math.min(pos, text.length));
+  const breakAt = p > 0 ? text.lastIndexOf('\n', p - 1) : -1;
+  const a = breakAt < 0 ? 0 : breakAt + 1;
+  let b = text.indexOf('\n', p);
+  if (b < 0) b = text.length;
+  else b += 1;
+  setPaperRange(a, b);
+}
+
+function paperSelectionText() {
+  const a = catcher.selectionStart;
+  const b = catcher.selectionEnd;
+  if (a == null || b == null || a === b) return '';
+  return catcher.value.slice(Math.min(a, b), Math.max(a, b));
+}
+
+function foreignField(node) {
+  if (!node || node === catcher || !node.closest) return false;
+  return !!node.closest('input, textarea, select, [contenteditable="true"]');
+}
+
+function finishPaperDrag(reshape) {
+  if (!paperDrag) return;
+  const info = paperDrag;
+  paperDrag = null;
+  if (info.frame) cancelAnimationFrame(info.frame);
+  try { paperWindow.releasePointerCapture(info.pointerId); } catch (err) { /* capture may already be gone */ }
+  if (!reshape || info.moved || info.shift) return;
+  const now = performance.now();
+  if (now - paperClicks.t < 400 && Math.abs(info.pos - paperClicks.pos) <= 2) paperClicks.n += 1;
+  else paperClicks.n = 1;
+  paperClicks.t = now;
+  paperClicks.pos = info.pos;
+  if (paperClicks.n >= 3) selectLine(info.pos);
+  else if (paperClicks.n >= 2) selectWord(info.pos);
+}
+
+function stepPaperDrag() {
+  if (!paperDrag) return;
+  const box = paperWindow.getBoundingClientRect();
+  const y = paperDrag.y;
+  const edge = y < box.top + 28 || y > box.bottom - 28;
+  if (y < box.top + 28) paperWindow.scrollTop -= 14;
+  else if (y > box.bottom - 28) paperWindow.scrollTop += 14;
+  const pos = cursorFromPoint(paperDrag.x, paperDrag.y);
+  setPaperRange(paperDrag.anchor, pos);
+  paperDrag.frame = edge ? requestAnimationFrame(stepPaperDrag) : 0;
+}
+
+function clearSelectionText() {
+  const before = catcher.value || '';
+  const start = catcher.selectionStart;
+  const end = catcher.selectionEnd;
+  if (start == null || end == null || start === end) return;
+  const a = Math.min(start, end);
+  const b = Math.max(start, end);
+  const next = before.slice(0, a) + before.slice(b);
+  holdVoice();
+  if (document.activeElement === catcher) {
+    try { catcher.setSelectionRange(a, b); } catch (err) { /* selection can be mid-update */ }
+    try {
+      if (document.execCommand('delete') && catcher.value === next) {
+        onEdit();
+        selAnchor = catcher.selectionStart;
+        return;
+      }
+    } catch (err) { /* fall through to a direct edit */ }
+  }
+  catcher.value = next;
+  placeCaret(a);
+  onEdit();
+}
+
+function closeEditMenu() {
+  const menu = document.getElementById('edit-menu');
+  if (menu) menu.hidden = true;
+}
+
+function openEditMenu(x, y) {
+  const menu = document.getElementById('edit-menu');
+  if (!menu) return;
+  const text = paperSelectionText();
+  menu.querySelector('[data-act="cut"]').disabled = !text;
+  menu.querySelector('[data-act="copy"]').disabled = !text;
+  menu.querySelector('[data-act="all"]').disabled = !catcher.value;
+  menu.hidden = false;
+  const width = menu.offsetWidth;
+  const height = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - width - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - height - 8)) + 'px';
+}
+
+function plainPaste(text) {
+  text = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!text) return;
+  insertText(text);
+  if (text.length < 2) {
+    feedback(text === '\n' ? 'return' : text === ' ' ? 'space' : 'key', text === '\n' ? '' : text);
+    return;
+  }
+  const count = Math.min(8, text.length);
+  for (let i = 0; i < count; i++) {
+    setTimeout(() => {
+      DaktiloAudio.hit('key', '');
+      if (i % 2 === 0) swing('');
+    }, i * 32);
+  }
+}
+
 function pointToCursor(x, y) {
   let node = null;
   let offset = 0;
@@ -1068,13 +1257,15 @@ function pointToCursor(x, y) {
 
 function paintLine(el, line, abs, selA, selB, marks) {
   const len = line.length;
+  const lineSel = len === 0 && selA !== selB && selA <= abs && selB > abs;
+  el.classList.toggle('sel-line', lineSel);
   const a = Math.max(0, Math.min(len, selA - abs));
   const b = Math.max(0, Math.min(len, selB - abs));
   const hasSel = selA !== selB && b > a;
   const caretAt = selA === selB && selA >= abs && selA <= abs + len ? selA - abs : -1;
   const ghost = catcher.value === '' && caretAt === 0;
   const inkSlice = typeof marks === 'string' ? marks.slice(abs, abs + len) : '';
-  const key = line + '\n' + a + ':' + b + ':' + caretAt + (ghost ? ':h' : '') + ':' + inkSlice + ':' + lang;
+  const key = line + '\n' + a + ':' + b + ':' + caretAt + (ghost ? ':h' : '') + (lineSel ? ':L' : '') + ':' + inkSlice + ':' + lang;
   if (el.dataset.k === key) return;
   el.dataset.k = key;
   el.classList.remove('red');
@@ -1174,19 +1365,17 @@ function onEdit() {
   doc.ink = retint(doc.body, doc.ink, catcher.value, script.ink === 'kirmizi');
   doc.body = catcher.value;
   doc.cursor = catcher.selectionStart;
+  const selEnd = catcher.selectionEnd;
   doc.updated = Date.now();
   pin = true;
   render();
+  if (!composing) flowPiece(doc, doc.cursor, selEnd, false);
   followCaret();
   if (after > before) addToday(after - before);
   updateMeta();
-  updateShelfLabels(doc);
+  updateShelfLabels(active());
   maybeBell();
   scheduleSave();
-  if (quiet) {
-    writingAt = Date.now();
-    document.documentElement.dataset.writing = '1';
-  }
 }
 
 function paintToday() {
@@ -1228,9 +1417,11 @@ function maybeBell() {
 function loadDoc(doc) {
   catcher.value = doc.body;
   const cursor = Math.max(0, Math.min(doc.cursor || 0, doc.body.length));
-  catcher.setSelectionRange(cursor, cursor);
+  try { catcher.setSelectionRange(cursor, cursor); } catch (err) { /* the caret is applied again after the page settles */ }
+  selAnchor = cursor;
   pin = true;
   render();
+  if (!flowing) flowPiece(doc, cursor, cursor, true);
   updateMeta();
   paintDate();
   paintLeaves();
@@ -1269,7 +1460,15 @@ function spin() {
   restart(leverEl, 'pull');
 }
 
+let voiceUntil = 0;
+let lastOsVoice = { type: '', data: '', at: 0 };
+
+function holdVoice() {
+  voiceUntil = performance.now() + 50;
+}
+
 function feedback(kind, ch) {
+  try { DaktiloAudio.start(); } catch (err) { /* typing still shows */ }
   DaktiloAudio.hit(kind, ch || '');
   nudge();
   if (kind === 'return') {
@@ -1291,25 +1490,67 @@ function feedback(kind, ch) {
   swing(base);
 }
 
+function focusCatcher() {
+  try { catcher.focus({ preventScroll: true }); }
+  catch (err) { catcher.focus(); }
+}
+
+function placeCaret(pos) {
+  selAnchor = pos;
+  try { catcher.setSelectionRange(pos, pos); } catch (err) { /* the phone keyboard may be mid-composition */ }
+}
+
 function insertText(str) {
+  holdVoice();
+  const before = catcher.value || '';
   const start = catcher.selectionStart;
   const end = catcher.selectionEnd;
-  catcher.setRangeText(str, start, end, 'end');
+  if (document.activeElement === catcher) {
+    try {
+      if (document.execCommand('insertText', false, str) && catcher.value !== before) {
+        onEdit();
+        return;
+      }
+    } catch (err) { /* fall through to a direct edit */ }
+  }
+  const a = start == null ? before.length : start;
+  const b = end == null ? a : end;
+  catcher.value = before.slice(0, a) + str + before.slice(b);
+  placeCaret(a + str.length);
   onEdit();
 }
 
 function deleteBack() {
+  typingForward = false;
+  holdVoice();
+  if (breakToPrevious()) return;
+  const before = catcher.value || '';
   const start = catcher.selectionStart;
   const end = catcher.selectionEnd;
-  typingForward = false;
-  if (start !== end) catcher.setRangeText('', start, end, 'end');
-  else if (start > 0) catcher.setRangeText('', start - 1, start, 'end');
+  if (document.activeElement === catcher && before.length && (start == null || end == null || start !== end || start > 0)) {
+    try {
+      if (document.execCommand('delete') && catcher.value !== before) {
+        onEdit();
+        return;
+      }
+    } catch (err) { /* fall through to a direct edit */ }
+  }
+  const a = start == null ? before.length : start;
+  const b = end == null ? a : end;
+  if (a !== b) {
+    catcher.value = before.slice(0, a) + before.slice(b);
+    placeCaret(a);
+  } else if (a > 0) {
+    catcher.value = before.slice(0, a - 1) + before.slice(b);
+    placeCaret(a - 1);
+  }
   onEdit();
 }
 
 function onVirtualKey(id) {
-  if (!started) begin();
-  catcher.focus();
+  if (!started) begin({ virtual: true });
+  if (phoneLayout()) document.documentElement.dataset.focus = '1';
+  else focusCatcher();
   if (id === 'Shift') {
     stickyShift = !stickyShift;
     shiftHold(stickyShift);
@@ -1345,7 +1586,7 @@ function begin(event) {
   veil.classList.add('hide');
   veil.inert = true;
   veil.setAttribute('aria-hidden', 'true');
-  catcher.focus();
+  if (!(event && event.virtual && phoneLayout())) focusCatcher();
   document.documentElement.dataset.focus = '1';
   if (!event || event.type !== 'keydown') return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1363,6 +1604,7 @@ function begin(event) {
 }
 
 function onTypeKey(event) {
+  if (canvasModal && !canvasModal.hidden) return;
   if (event.key === 'Shift') {
     shiftHold(true);
     return;
@@ -1376,6 +1618,10 @@ function onTypeKey(event) {
   }
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
     pin = true;
+    if (!event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey && crossSheet(event.key)) {
+      event.preventDefault();
+      return;
+    }
   }
   if (event.repeat && event.key.length === 1 && event.key !== ' ') {
     event.preventDefault();
@@ -1391,26 +1637,63 @@ function onTypeKey(event) {
   }
   if (event.key === 'Enter') {
     typingForward = false;
+    holdVoice();
     feedback('return');
     return;
   }
   if (event.key === 'Backspace' || event.key === 'Delete') {
+    if (event.key === 'Backspace' && breakToPrevious()) {
+      event.preventDefault();
+      typingForward = false;
+      holdVoice();
+      feedback('backspace');
+      return;
+    }
+    if (event.key === 'Delete' && breakToNext()) {
+      event.preventDefault();
+      typingForward = false;
+      holdVoice();
+      feedback('backspace');
+      return;
+    }
     typingForward = false;
+    holdVoice();
     feedback('backspace');
     return;
   }
   if (event.key.length === 1) {
     typingForward = true;
+    holdVoice();
     feedback(event.key === ' ' ? 'space' : 'key', event.key);
   }
 }
 
-function setPanel(el, open) {
-  el.classList.toggle('open', open);
-  el.inert = !open;
-  el.setAttribute('aria-hidden', open ? 'false' : 'true');
-  if (mixerPanel.classList.contains('open')) document.documentElement.dataset.panel = 'mixer';
-  else delete document.documentElement.dataset.panel;
+function voiceInput(event) {
+  if (performance.now() < voiceUntil) return;
+  const type = event.inputType || '';
+  if (!type || type === 'insertFromPaste' || type === 'historyUndo' || type === 'historyRedo') return;
+  const data = event.data == null ? '' : String(event.data);
+  const now = performance.now();
+  const same = data === lastOsVoice.data && now - lastOsVoice.at < 60;
+  if (type === 'insertCompositionText' && same) return;
+  if (type === 'insertText' && lastOsVoice.type === 'insertCompositionText' && data === lastOsVoice.data && now - lastOsVoice.at < 150) return;
+  if (type.indexOf('delete') === 0 || type === 'deleteByCut') {
+    lastOsVoice = { type: type, data: '', at: now };
+    typingForward = false;
+    feedback('backspace');
+    return;
+  }
+  if (type === 'insertLineBreak' || type === 'insertParagraph' || data === '\n') {
+    lastOsVoice = { type: type, data: '\n', at: now };
+    typingForward = false;
+    feedback('return');
+    return;
+  }
+  if (type !== 'insertText' && type !== 'insertCompositionText' && type !== 'insertReplacementText' && type !== 'insertFromDrop') return;
+  const ch = data.slice(-1);
+  lastOsVoice = { type: type, data: data, at: now };
+  typingForward = true;
+  feedback(!ch || ch === '\n' ? 'key' : ch === ' ' ? 'space' : 'key', ch === '\n' ? '' : ch);
 }
 
 const FOLDER_TONES = ['#e4d0a4', '#d9c4a4', '#e6d3c2', '#cfd6c4', '#e3cbb4', '#d8c7aa'];
@@ -1597,38 +1880,395 @@ function moveDoc(id, folderId) {
   catcher.focus();
 }
 
-function turnPage() {
-  const doc = active();
-  if (!noteHasBody(doc)) {
-    toast('toast.empty');
+function sheetLineHeight() {
+  const lh = parseFloat(getComputedStyle(sheet).lineHeight);
+  return lh > 0 ? lh : 31;
+}
+
+// A4 is 210mm by 297mm. A page holds that many rows at the current line width.
+function pageCapacity() {
+  const width = sheet.getBoundingClientRect().width;
+  if (width < 8) return 0;
+  const date = document.getElementById('sheet-date');
+  const dateH = date ? date.getBoundingClientRect().height : 0;
+  const rows = Math.floor((width * (297 / 210) - dateH) / sheetLineHeight());
+  return rows > 12 ? rows : 12;
+}
+
+function paintedRows() {
+  const lh = sheetLineHeight();
+  const kids = sheet.children;
+  let rows = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const h = kids[i].getBoundingClientRect().height;
+    rows += Math.max(1, Math.round(h / lh) || 1);
+  }
+  return rows || 1;
+}
+
+function textFits(text) {
+  catcher.value = text;
+  const end = text.length;
+  try { catcher.setSelectionRange(end, end); } catch (err) { /* the measure still paints */ }
+  render();
+  return paintedRows() <= pageCapacity();
+}
+
+function snapCut(text, index) {
+  if (index >= text.length) return text.length;
+  if (index > 0 && index < text.length) {
+    const lead = text.charCodeAt(index - 1);
+    const tail = text.charCodeAt(index);
+    if (lead >= 0xD800 && lead <= 0xDBFF && tail >= 0xDC00 && tail <= 0xDFFF) {
+      if (index + 1 <= text.length && textFits(text.slice(0, index + 1))) return index + 1;
+      return Math.max(1, index - 1);
+    }
+  }
+  return Math.max(1, index);
+}
+
+function tidyCut(text, best) {
+  const floor = Math.max(1, Math.floor(best * 0.7));
+  for (let i = best; i >= floor; i--) {
+    if (text[i - 1] === '\n') return snapCut(text, i);
+  }
+  for (let i = best; i >= floor; i--) {
+    const ch = text[i - 1];
+    if (ch === ' ' || ch === '\t') return snapCut(text, i);
+  }
+  return snapCut(text, best);
+}
+
+function takePage(text) {
+  const limit = text.length;
+  if (!limit) return 0;
+  let lo = 0;
+  let hi = Math.min(limit, 48);
+  while (hi < limit && textFits(text.slice(0, hi))) {
+    lo = hi;
+    hi = Math.min(limit, hi * 2);
+  }
+  if (hi === limit && textFits(text)) return limit;
+  let best = Math.max(1, lo);
+  let low = lo + 1;
+  let high = hi - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (textFits(text.slice(0, mid))) {
+      best = mid;
+      low = mid + 1;
+    } else high = mid - 1;
+  }
+  if (!best || !textFits(text.slice(0, best))) best = 1;
+  return tidyCut(text, best);
+}
+
+function paginate(text, ink) {
+  const pages = [];
+  if (!text) return [{ body: '', ink: '' }];
+  let rest = text;
+  let marks = ink || '';
+  let guard = 0;
+  while (rest && guard < 80) {
+    guard++;
+    let cut = takePage(rest);
+    if (cut < 1) cut = 1;
+    if (cut > rest.length) cut = rest.length;
+    pages.push({ body: rest.slice(0, cut), ink: marks.slice(0, cut) });
+    rest = rest.slice(cut);
+    marks = marks.slice(cut);
+  }
+  if (rest) pages.push({ body: rest, ink: marks });
+  return pages;
+}
+
+function pieceSheets(doc) {
+  const mates = pieceMates(doc);
+  return mates.length ? mates : [doc];
+}
+
+function assemble(sheets, focus, localStart, localEnd) {
+  let text = '';
+  let ink = '';
+  let cursor = 0;
+  let cursorEnd = 0;
+  let seen = false;
+  const a0 = localStart == null ? 0 : localStart;
+  const b0 = localEnd == null ? a0 : localEnd;
+  for (let i = 0; i < sheets.length; i++) {
+    const body = String(sheets[i].body || '');
+    if (i > 0 && sheets[i].flowed !== true && body) {
+      const prev = String(sheets[i - 1].body || '');
+      if (prev && !prev.endsWith('\n')) {
+        text += '\n\n';
+        ink += '00';
+      }
+    }
+    if (focus && sheets[i].id === focus.id) {
+      const a = Math.max(0, Math.min(Math.min(a0, b0), body.length));
+      const b = Math.max(a, Math.min(Math.max(a0, b0), body.length));
+      cursor = text.length + a;
+      cursorEnd = text.length + b;
+      seen = true;
+    }
+    text += body;
+    ink += fitInk(body, sheets[i].ink);
+  }
+  if (!seen) {
+    cursor = text.length;
+    cursorEnd = cursor;
+  }
+  return { text: text, ink: ink, cursor: cursor, cursorEnd: cursorEnd };
+}
+
+function restoreTyping(doc, a, b) {
+  if (!doc) return;
+  const body = doc.body || '';
+  const start = Math.max(0, Math.min(a == null ? body.length : a, body.length));
+  const end = Math.max(start, Math.min(b == null ? start : b, body.length));
+  activeId = doc.id;
+  doc.cursor = start;
+  catcher.value = body;
+  try { catcher.setSelectionRange(start, end); } catch (err) { /* the phone keyboard may be mid-composition */ }
+  selAnchor = start;
+  render();
+}
+
+function stampPiece(all) {
+  all.forEach((doc) => { doc.flowed = true; });
+  if (all.length < 2) {
+    if (all[0]) all[0].sheetNo = 1;
     return;
   }
-  if (!allowPageAdd()) return;
-  if (!doc.pieceId) {
-    doc.pieceId = uid();
-    doc.sheetNo = 1;
+  let pieceId = null;
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].pieceId) {
+      pieceId = all[i].pieceId;
+      break;
+    }
   }
-  doc.shelved = true;
-  doc.updated = Date.now();
-  landedId = doc.id;
-  const maxNo = docs.reduce((max, item) => {
-    return item.pieceId === doc.pieceId ? Math.max(max, item.sheetNo || 1) : max;
-  }, 1);
-  const next = blankDoc();
-  next.pieceId = doc.pieceId;
-  next.sheetNo = maxNo + 1;
-  next.folderId = doc.folderId;
-  next.shelved = false;
-  docs.unshift(next);
-  activeId = next.id;
-  clearTimeout(saveTimer);
-  setSave('save.saved');
-  loadDoc(next);
-  renderShelf();
-  persist();
-  if (shelfOpen) closeShelf();
-  else catcher.focus();
-  toast('toast.added');
+  if (!pieceId) pieceId = uid();
+  all.forEach((doc, i) => {
+    doc.pieceId = pieceId;
+    doc.sheetNo = i + 1;
+  });
+}
+
+function applyFlow(list, from, pages, caret, caretEnd, origin, localStart, localEnd) {
+  const tail = list.slice(from);
+  if (from > 0 && pages.every((page) => !page.body)) {
+    const drop = new Set(tail.map((item) => item.id));
+    docs = docs.filter((item) => !drop.has(item.id));
+    if (!docs.length) docs.push(blankDoc());
+    const head = list.slice(0, from);
+    stampPiece(head);
+    const prev = head[head.length - 1];
+    const at = prev.body.length;
+    prev.cursor = at;
+    activeId = prev.id;
+    catcher.value = prev.body;
+    try { catcher.setSelectionRange(at, at); } catch (err) { /* the caret returns to the previous page */ }
+    selAnchor = at;
+    pin = true;
+    render();
+    paintDate();
+    paintLeaves();
+    renderShelf();
+    if (!booting) scheduleSave();
+    return;
+  }
+  const same = pages.length === tail.length && pages.every((page, i) => page.body === tail[i].body);
+  if (same) {
+    let stamped = false;
+    tail.forEach((doc) => {
+      if (doc.flowed !== true) {
+        doc.flowed = true;
+        stamped = true;
+      }
+    });
+    restoreTyping(origin, localStart, localEnd);
+    if (stamped && !booting) scheduleSave();
+    return;
+  }
+  const head = list.slice(0, from);
+  const kept = [];
+  let created = 0;
+  for (let i = 0; i < pages.length; i++) {
+    let doc = tail[i];
+    if (!doc) {
+      doc = blankDoc();
+      doc.created = origin.created;
+      doc.folderId = origin.folderId || null;
+      docs.unshift(doc);
+      created++;
+    }
+    doc.body = pages[i].body;
+    doc.ink = fitInk(pages[i].body, pages[i].ink);
+    doc.updated = Date.now();
+    if (noteHasBody(doc)) doc.shelved = true;
+    kept.push(doc);
+  }
+  const extras = tail.slice(pages.length);
+  const drop = new Set(extras.map((item) => item.id));
+  if (drop.size) {
+    docs = docs.filter((item) => !drop.has(item.id));
+    if (!docs.length) docs.push(kept[0] || blankDoc());
+  }
+  const all = head.concat(kept);
+  stampPiece(all);
+  let seen = 0;
+  let home = kept[kept.length - 1];
+  let local = home.body.length;
+  for (let i = 0; i < kept.length; i++) {
+    const nextSeen = seen + kept[i].body.length;
+    if (caret <= nextSeen || i === kept.length - 1) {
+      home = kept[i];
+      local = Math.max(0, Math.min(kept[i].body.length, caret - seen));
+      break;
+    }
+    seen = nextSeen;
+  }
+  let mark = local;
+  seen = 0;
+  for (let i = 0; i < kept.length; i++) {
+    const nextSeen = seen + kept[i].body.length;
+    if (caretEnd <= nextSeen || i === kept.length - 1) {
+      if (kept[i].id === home.id) mark = Math.max(local, Math.min(kept[i].body.length, caretEnd - seen));
+      break;
+    }
+    seen = nextSeen;
+  }
+  home.cursor = local;
+  activeId = home.id;
+  catcher.value = home.body;
+  try { catcher.setSelectionRange(local, mark); } catch (err) { /* the caret still lands on this page */ }
+  selAnchor = local;
+  pin = true;
+  render();
+  paintDate();
+  paintLeaves();
+  if (created || drop.size) renderShelf();
+  else all.forEach(updateShelfLabels);
+  if (!booting) scheduleSave();
+}
+
+function flowPiece(origin, localStart, localEnd, whole) {
+  if (flowing || composing || !origin) return;
+  const cap = pageCapacity();
+  if (!cap) {
+    if (flowWait) return;
+    flowWait = requestAnimationFrame(() => {
+      flowWait = 0;
+      const doc = active();
+      if (doc && pageCapacity()) flowPiece(doc, catcher.selectionStart || 0, catcher.selectionEnd || 0, true);
+    });
+    return;
+  }
+  const list = pieceSheets(origin);
+  const index = Math.max(0, list.findIndex((item) => item.id === origin.id));
+  if (!whole && index === list.length - 1 && catcher.value === origin.body && paintedRows() <= cap) return;
+  const from = whole ? 0 : index;
+  const start = localStart == null ? (origin.cursor || 0) : localStart;
+  const end = localEnd == null ? start : localEnd;
+  flowing = true;
+  try {
+    const packed = assemble(list.slice(from), origin, start, end);
+    const pages = paginate(packed.text, packed.ink);
+    applyFlow(list, from, pages, packed.cursor, packed.cursorEnd, origin, start, end);
+  } finally {
+    flowing = false;
+    const doc = active();
+    if (doc && catcher.value !== doc.body) restoreTyping(doc, doc.cursor || 0, doc.cursor || 0);
+  }
+}
+
+function showSheet(doc, pos) {
+  if (!doc) return;
+  const at = Math.max(0, Math.min(pos || 0, doc.body.length));
+  if (activeId !== doc.id) settleShelf(active());
+  activeId = doc.id;
+  doc.cursor = at;
+  catcher.value = doc.body;
+  placeCaret(at);
+  pin = true;
+  render();
+  updateMeta();
+  paintDate();
+  paintLeaves();
+  quietSave();
+  requestAnimationFrame(followCaret);
+}
+
+function crossSheet(key) {
+  const a = catcher.selectionStart;
+  const b = catcher.selectionEnd;
+  if (a == null || a !== b) return false;
+  const doc = active();
+  const mates = pieceMates(doc);
+  if (mates.length < 2) return false;
+  const index = mates.findIndex((item) => item.id === doc.id);
+  if ((key === 'ArrowLeft' || key === 'ArrowUp') && a === 0 && index > 0) {
+    showSheet(mates[index - 1], mates[index - 1].body.length);
+    return true;
+  }
+  if ((key === 'ArrowRight' || key === 'ArrowDown') && a === catcher.value.length && index < mates.length - 1) {
+    showSheet(mates[index + 1], 0);
+    return true;
+  }
+  return false;
+}
+
+function siblingDrop(body, fromEnd) {
+  let drop = 1;
+  if (fromEnd) {
+    const cut = body.length - 1;
+    const tail = body.charCodeAt(cut);
+    const lead = cut > 0 ? body.charCodeAt(cut - 1) : 0;
+    if (tail >= 0xDC00 && tail <= 0xDFFF && lead >= 0xD800 && lead <= 0xDBFF) drop = 2;
+    return drop;
+  }
+  const lead = body.charCodeAt(0);
+  const tail = body.length > 1 ? body.charCodeAt(1) : 0;
+  if (lead >= 0xD800 && lead <= 0xDBFF && tail >= 0xDC00 && tail <= 0xDFFF) drop = 2;
+  return drop;
+}
+
+function breakToPrevious() {
+  const doc = active();
+  const start = catcher.selectionStart;
+  const end = catcher.selectionEnd;
+  if (start == null || end == null || start !== end || start !== 0) return false;
+  const mates = pieceMates(doc);
+  const index = mates.findIndex((item) => item.id === doc.id);
+  const prev = index > 0 ? mates[index - 1] : null;
+  if (!prev || !prev.body) return false;
+  const drop = siblingDrop(prev.body, true);
+  const at = prev.body.length - drop;
+  prev.body = prev.body.slice(0, at);
+  prev.ink = fitInk(prev.body, String(prev.ink || '').slice(0, at));
+  prev.updated = Date.now();
+  activeId = prev.id;
+  catcher.value = prev.body;
+  placeCaret(at);
+  onEdit();
+  return true;
+}
+
+function breakToNext() {
+  const doc = active();
+  const start = catcher.selectionStart;
+  const end = catcher.selectionEnd;
+  if (start == null || end == null || start !== end || start !== (catcher.value || '').length) return false;
+  const mates = pieceMates(doc);
+  const index = mates.findIndex((item) => item.id === doc.id);
+  const next = mates[index + 1];
+  if (!next || !next.body) return false;
+  const drop = siblingDrop(next.body, false);
+  next.body = next.body.slice(drop);
+  next.ink = fitInk(next.body, String(next.ink || '').slice(drop));
+  next.updated = Date.now();
+  onEdit();
+  return true;
 }
 
 function pieceMates(doc) {
@@ -1644,6 +2284,8 @@ function paintLeaves() {
   const mates = pieceMates(doc);
   if (mates.length < 2) {
     leaves.hidden = true;
+    const label = document.getElementById('leaf-label');
+    if (label) label.textContent = '';
     return;
   }
   leaves.hidden = false;
@@ -1658,7 +2300,10 @@ function stepLeaf(dir) {
   const index = mates.findIndex((item) => item.id === activeId);
   const next = mates[index + dir];
   if (!next) return;
-  openDoc(next.id);
+  const pos = Number.isFinite(next.cursor) ? next.cursor : 0;
+  showSheet(next, pos);
+  if (shelfOpen) closeShelf();
+  else catcher.focus();
 }
 
 function searchLocale() {
@@ -1705,6 +2350,7 @@ function exportShelf() {
       sheetNo: doc.sheetNo,
       created: doc.created,
       ink: doc.ink,
+      flowed: doc.flowed === true,
     })),
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -2244,7 +2890,55 @@ function fillCanvasCopy() {
   if (canvasTitle) canvasTitle.textContent = copy.title;
   if (canvasP1) canvasP1.textContent = copy.p1;
   if (canvasP2) canvasP2.textContent = copy.p2;
-  if (canvasPin) canvasPin.textContent = t(canvasPinned() ? 'pin.off' : 'pin.on');
+  if (canvasPin) {
+    const held = canvasPinned();
+    canvasPin.textContent = t(held ? 'pin.off' : 'pin.on');
+    canvasPin.setAttribute('aria-pressed', held ? 'true' : 'false');
+  }
+  paintCanvasCount();
+}
+
+function canvasIndex(piece) {
+  if (!piece || typeof PAINTINGS === 'undefined') return -1;
+  for (let i = 0; i < PAINTINGS.length; i++) {
+    if (PAINTINGS[i].id === piece.id) return i;
+  }
+  return -1;
+}
+
+function paintCanvasCount() {
+  const el = document.getElementById('canvas-count');
+  if (!el || typeof PAINTINGS === 'undefined' || !PAINTINGS.length || !canvasPiece) return;
+  const index = canvasIndex(canvasPiece);
+  el.textContent = (index < 0 ? 1 : index + 1) + ' / ' + PAINTINGS.length;
+}
+
+function warmCanvas(index) {
+  if (typeof PAINTINGS === 'undefined' || !PAINTINGS.length) return;
+  [index - 1, index + 1].forEach((slot) => {
+    const piece = PAINTINGS[(slot + PAINTINGS.length) % PAINTINGS.length];
+    if (!piece) return;
+    const img = new Image();
+    img.src = piece.src;
+  });
+}
+
+function presentCanvas(piece) {
+  if (!piece) return;
+  showCanvas(piece);
+  if (canvasView) canvasView.src = piece.src;
+  fillCanvasCopy();
+  try { sessionStorage.setItem(CANVAS_LAST, piece.id); } catch (err) { /* gizli sekme */ }
+  warmCanvas(Math.max(0, canvasIndex(piece)));
+}
+
+function stepCanvas(dir) {
+  if (!canvasPiece || typeof PAINTINGS === 'undefined' || !PAINTINGS.length) return;
+  let index = canvasIndex(canvasPiece);
+  if (index < 0) index = 0;
+  const next = PAINTINGS[(index + dir + PAINTINGS.length) % PAINTINGS.length];
+  presentCanvas(next);
+  if (canvasCard) canvasCard.scrollTop = 0;
 }
 
 function canvasPinned() {
@@ -2270,13 +2964,12 @@ function pickCanvas() {
 }
 
 function openCanvas() {
-  if (quiet || !canvasPiece || !canvasModal) return;
+  if (!canvasPiece || !canvasModal) return;
   if (!started) begin();
   if (shelfOpen) closeShelf();
   setScriptOpen(false);
-  setPanel(mixerPanel, false);
-  canvasView.src = canvasPiece.src;
-  fillCanvasCopy();
+  setSoundOpen(false);
+  presentCanvas(canvasPiece);
   canvasModal.hidden = false;
   canvasHang.setAttribute('aria-expanded', 'true');
   canvasCard.focus();
@@ -2284,6 +2977,8 @@ function openCanvas() {
 
 function closeCanvas() {
   if (!canvasModal || canvasModal.hidden) return;
+  const pinned = paintingById(localStorage.getItem(CANVAS_KEY));
+  if (pinned && (!canvasPiece || pinned.id !== canvasPiece.id)) showCanvas(pinned);
   canvasModal.hidden = true;
   if (canvasHang) canvasHang.setAttribute('aria-expanded', 'false');
   if (started) catcher.focus();
@@ -2294,18 +2989,19 @@ function toggleCanvasPin() {
   if (canvasPinned()) {
     localStorage.removeItem(CANVAS_KEY);
     canvasPin.textContent = t('pin.on');
+    canvasPin.setAttribute('aria-pressed', 'false');
     return;
   }
   localStorage.setItem(CANVAS_KEY, canvasPiece.id);
   canvasPin.textContent = t('pin.off');
+  canvasPin.setAttribute('aria-pressed', 'true');
   try { sessionStorage.setItem(CANVAS_LAST, canvasPiece.id); } catch (err) { /* gizli sekme */ }
 }
 
 function openShelf() {
-  if (quiet) return;
   if (!started) begin();
   setScriptOpen(false);
-  setPanel(mixerPanel, false);
+  setSoundOpen(false);
   shelfOpen = true;
   shelfModal.hidden = false;
   bookcase.setAttribute('aria-expanded', 'true');
@@ -2511,7 +3207,35 @@ function maybeBackupReminder() {
 function chooseTime(next) {
   timeMode = 'manual';
   applyTime(next);
+  setTimeOpen(false);
   toast('time.' + time);
+}
+
+function paintTime() {
+  const label = document.getElementById('time-label');
+  const key = 'time.' + (['sabah', 'gun', 'aksam', 'gece'].includes(time) ? time : 'aksam');
+  if (label) {
+    label.setAttribute('data-i18n', key);
+    label.textContent = t(key);
+  }
+  const toggle = document.getElementById('time-toggle');
+  if (toggle) {
+    toggle.querySelectorAll('svg[data-mark]').forEach((icon) => {
+      icon.hidden = icon.dataset.mark !== time;
+    });
+  }
+  document.querySelectorAll('#time-menu button[data-time]').forEach((button) => {
+    button.setAttribute('aria-checked', button.dataset.time === time ? 'true' : 'false');
+  });
+}
+
+function setTimeOpen(on) {
+  timeOpen = !!on;
+  const menu = document.getElementById('time-menu');
+  const toggle = document.getElementById('time-toggle');
+  if (menu) menu.hidden = !timeOpen;
+  if (toggle) toggle.setAttribute('aria-expanded', timeOpen ? 'true' : 'false');
+  if (timeOpen) setWeatherOpen(false);
 }
 
 function followClock() {
@@ -2524,25 +3248,27 @@ function buildDial() {
   const nums = document.getElementById('dial-nums');
   if (!ticks || ticks.childElementCount) return;
   const cx = 100;
-  const cy = 130;
+  const cy = 100;
   for (let i = 0; i < 60; i++) {
-    if (i % 5 === 0) continue;
+    if (i % 15 === 0) continue;
+    const hour = i % 5 === 0;
     const angle = (i * 6 - 90) * Math.PI / 180;
+    const inner = hour ? 52 : 58;
     const line = document.createElementNS(ns, 'line');
-    line.setAttribute('x1', (cx + Math.cos(angle) * 46).toFixed(1));
-    line.setAttribute('y1', (cy + Math.sin(angle) * 46).toFixed(1));
-    line.setAttribute('x2', (cx + Math.cos(angle) * 50.5).toFixed(1));
-    line.setAttribute('y2', (cy + Math.sin(angle) * 50.5).toFixed(1));
-    line.setAttribute('stroke', '#8a6844');
-    line.setAttribute('stroke-width', '0.8');
+    line.setAttribute('x1', (cx + Math.cos(angle) * inner).toFixed(1));
+    line.setAttribute('y1', (cy + Math.sin(angle) * inner).toFixed(1));
+    line.setAttribute('x2', (cx + Math.cos(angle) * 62).toFixed(1));
+    line.setAttribute('y2', (cy + Math.sin(angle) * 62).toFixed(1));
+    line.setAttribute('stroke', hour ? '#2a1c12' : '#8a6844');
+    line.setAttribute('stroke-width', hour ? '1.8' : '0.7');
+    line.setAttribute('stroke-linecap', 'round');
     ticks.appendChild(line);
   }
-  const labels = ['XII', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI'];
-  labels.forEach((label, i) => {
-    const angle = (i * 30 - 90) * Math.PI / 180;
+  ['12', '3', '6', '9'].forEach((label, i) => {
+    const angle = (i * 90 - 90) * Math.PI / 180;
     const text = document.createElementNS(ns, 'text');
-    text.setAttribute('x', (cx + Math.cos(angle) * 33).toFixed(1));
-    text.setAttribute('y', (cy + Math.sin(angle) * 33).toFixed(1));
+    text.setAttribute('x', (cx + Math.cos(angle) * 44).toFixed(1));
+    text.setAttribute('y', (cy + Math.sin(angle) * 44).toFixed(1));
     text.textContent = label;
     nums.appendChild(text);
   });
@@ -2556,7 +3282,7 @@ function paintMantel() {
   const min = now.getMinutes();
   const hour = now.getHours();
   const turn = (id, deg) => {
-    document.getElementById(id).setAttribute('transform', 'rotate(' + deg.toFixed(2) + ' 100 130)');
+    document.getElementById(id).setAttribute('transform', 'rotate(' + deg.toFixed(2) + ' 100 100)');
   };
   turn('hand-hour', (hour % 12) * 30 + min * 0.5);
   turn('hand-minute', min * 6 + sec * 0.1);
@@ -2588,28 +3314,11 @@ function armClock() {
   }, wait);
 }
 
-function setQuiet(on) {
-  quiet = !!on;
-  if (quiet) {
-    document.documentElement.dataset.quiet = '1';
-    if (shelfOpen) closeShelf();
-    closeCanvas();
-  } else {
-    delete document.documentElement.dataset.quiet;
-    delete document.documentElement.dataset.writing;
-  }
-  const button = document.getElementById('quiet');
-  if (button) button.setAttribute('aria-pressed', quiet ? 'true' : 'false');
-  if (!booting) persist();
-}
-
 function applyTime(next) {
   if (!['sabah', 'gun', 'aksam', 'gece'].includes(next)) next = 'aksam';
   time = next;
   document.documentElement.dataset.time = time;
-  document.querySelectorAll('.times button[data-time]').forEach((button) => {
-    button.setAttribute('aria-checked', button.dataset.time === time ? 'true' : 'false');
-  });
+  paintTime();
   syncScene();
   if (!booting) scheduleSave();
 }
@@ -2628,52 +3337,80 @@ function sizeRain() {
   if (rainCtx) rainCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
-function tickRain() {
-  if (!rainOn) return;
-  const level = DaktiloAudio.levels.rain;
-  const width = rain.clientWidth;
-  const height = rain.clientHeight;
-  if (level < 0.03 || document.hidden || width < 2) {
-    rainOn = false;
-    drops.length = 0;
-    rainCtx.clearRect(0, 0, width, height);
-    return;
-  }
-  const spawn = Math.min(8, Math.floor(level * 7));
-  if (drops.length < 220) {
-    for (let i = 0; i < spawn; i++) {
+function drawRain(width, height) {
+  if (drops.length < 160) {
+    for (let i = 0; i < 5; i++) {
       drops.push({
         x: Math.random() * width,
-        y: -12,
-        len: 10 + Math.random() * 16,
-        speed: 6 + Math.random() * 9 + level * 8,
-        alpha: 0.15 + Math.random() * 0.4,
+        y: Math.random() * height,
+        len: 12 + Math.random() * 16,
+        speed: 10 + Math.random() * 8,
+        alpha: 0.28 + Math.random() * 0.4,
       });
     }
   }
-  rainCtx.clearRect(0, 0, width, height);
-  rainCtx.lineWidth = 1;
+  rainCtx.lineCap = 'round';
   for (let i = drops.length - 1; i >= 0; i--) {
     const drop = drops[i];
     drop.y += drop.speed;
-    drop.x += 1.1;
-    rainCtx.strokeStyle = 'rgba(232, 240, 246, ' + Math.min(0.85, drop.alpha + 0.25).toFixed(3) + ')';
-    rainCtx.lineWidth = drop.len > 18 ? 1.4 : 1;
+    drop.x += 1.4;
+    rainCtx.strokeStyle = 'rgba(214, 228, 238, ' + Math.min(0.9, drop.alpha + 0.25).toFixed(3) + ')';
+    rainCtx.lineWidth = drop.len > 20 ? 1.5 : 1;
     rainCtx.beginPath();
     rainCtx.moveTo(drop.x, drop.y);
-    rainCtx.lineTo(drop.x + 2.2, drop.y + drop.len);
+    rainCtx.lineTo(drop.x + 2.4, drop.y + drop.len);
     rainCtx.stroke();
-    if (drop.y > height + 20) drops.splice(i, 1);
+    if (drop.y > height + 24) drops.splice(i, 1);
   }
-  rainTimer = requestAnimationFrame(tickRain);
 }
 
-function syncRainLoop() {
-  const on = DaktiloAudio.levels.rain > 0.03 && !document.hidden;
+function drawSnow(width, height) {
+  if (drops.length < 80) {
+    for (let i = 0; i < 2; i++) {
+      drops.push({
+        x: Math.random() * width,
+        y: Math.random() * height,
+        r: 1.2 + Math.random() * 2.4,
+        speed: 0.55 + Math.random() * 1.15,
+        drift: (Math.random() - 0.5) * 0.7,
+        alpha: 0.55 + Math.random() * 0.4,
+      });
+    }
+  }
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const flake = drops[i];
+    flake.y += flake.speed;
+    flake.x += flake.drift + Math.sin(flake.y * 0.04) * 0.35;
+    rainCtx.fillStyle = 'rgba(255, 255, 255, ' + flake.alpha.toFixed(3) + ')';
+    rainCtx.beginPath();
+    rainCtx.arc(flake.x, flake.y, flake.r, 0, Math.PI * 2);
+    rainCtx.fill();
+    if (flake.y > height + 8) drops.splice(i, 1);
+  }
+}
+
+function tickWeather() {
+  if (!rainOn) return;
+  const width = rain.clientWidth;
+  const height = rain.clientHeight;
+  if (document.hidden || width < 2 || !rainCtx) {
+    rainOn = false;
+    drops.length = 0;
+    if (rainCtx) rainCtx.clearRect(0, 0, width, height);
+    return;
+  }
+  rainCtx.clearRect(0, 0, width, height);
+  if (weather === 'kar') drawSnow(width, height);
+  else if (weather === 'yagmur') drawRain(width, height);
+  rainTimer = requestAnimationFrame(tickWeather);
+}
+
+function syncWeatherLoop() {
+  const on = (weather === 'yagmur' || weather === 'kar') && !document.hidden;
   if (on && !rainOn) {
     rainOn = true;
     sizeRain();
-    rainTimer = requestAnimationFrame(tickRain);
+    rainTimer = requestAnimationFrame(tickWeather);
   } else if (!on && rainOn) {
     rainOn = false;
     cancelAnimationFrame(rainTimer);
@@ -2683,11 +3420,9 @@ function syncRainLoop() {
 }
 
 function syncScene() {
-  const levels = DaktiloAudio.levels;
-  document.documentElement.dataset.raining = levels.rain > 0.04 ? '1' : '0';
-  document.documentElement.dataset.fire = levels.fire > 0.05 ? '1' : '0';
+  paintWeather();
   refreshPhoto();
-  syncRainLoop();
+  syncWeatherLoop();
 }
 
 function showDoor(key) {
@@ -2795,6 +3530,8 @@ function refreshLanguage() {
   paintBookcase();
   paintMantel();
   paintAccount();
+  paintWeather();
+  paintTime();
   if (canvasPiece) {
     showCanvas(canvasPiece);
     fillCanvasCopy();
@@ -2808,7 +3545,6 @@ function refreshLanguage() {
 function refreshRoom() {
   applyLayout();
   applyTime(time);
-  setQuiet(quiet);
   loadDoc(active());
   renderShelf();
   rollToday();
@@ -3359,6 +4095,12 @@ function bind() {
       if (event.key === 'Escape') {
         event.preventDefault();
         closeCanvas();
+        return;
+      }
+      if (!event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.preventDefault();
+        stepCanvas(event.key === 'ArrowLeft' ? -1 : 1);
+        return;
       }
       const save = (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's';
       if (!save) return;
@@ -3380,7 +4122,34 @@ function bind() {
       begin(event);
       return;
     }
+    if (timeOpen && event.key === 'Escape') {
+      event.preventDefault();
+      setTimeOpen(false);
+      catcher.focus();
+      return;
+    }
+    if (weatherOpen && event.key === 'Escape') {
+      event.preventDefault();
+      setWeatherOpen(false);
+      catcher.focus();
+      return;
+    }
+    if (soundOpen && (event.key === 'Escape' || event.target !== soundLevel)) {
+      const escape = event.key === 'Escape';
+      setSoundOpen(false);
+      if (escape) {
+        event.preventDefault();
+        catcher.focus();
+        return;
+      }
+    }
     if (event.key === 'Escape') {
+      const editMenu = document.getElementById('edit-menu');
+      if (editMenu && !editMenu.hidden) {
+        event.preventDefault();
+        closeEditMenu();
+        return;
+      }
       if (scriptOpen && !shelfOpen) {
         setScriptOpen(false);
         catcher.focus();
@@ -3392,7 +4161,6 @@ function bind() {
         return;
       }
       const busy = !!(confirmId || moveId || menuId || renamingId || namingFolder || (shelfSearch && shelfSearch.value));
-      setPanel(mixerPanel, false);
       if (confirmId === 'import') pendingImport = null;
       confirmId = null;
       moveId = null;
@@ -3430,6 +4198,13 @@ function bind() {
     if (event.key === 'Shift') shiftHold(false);
   });
   catcher.addEventListener('keydown', onTypeKey);
+  catcher.addEventListener('compositionstart', () => { composing = true; });
+  catcher.addEventListener('compositionend', () => {
+    composing = false;
+    Promise.resolve().then(() => {
+      if (!composing) onEdit();
+    });
+  });
   catcher.addEventListener('input', (event) => {
     if (event.inputType === 'insertFromPaste') {
       typingForward = true;
@@ -3440,7 +4215,7 @@ function bind() {
           if (i % 2 === 0) swing('');
         }, i * 32);
       }
-    }
+    } else voiceInput(event);
     onEdit();
     typingForward = false;
   });
@@ -3450,23 +4225,144 @@ function bind() {
   });
   catcher.addEventListener('blur', () => { document.documentElement.dataset.focus = '0'; });
   document.addEventListener('selectionchange', () => {
-    if (!started || document.activeElement !== catcher) return;
+    if (flowing || !started || document.activeElement !== catcher) return;
     const doc = active();
-    doc.cursor = catcher.selectionStart;
+    const a = catcher.selectionStart;
+    const b = catcher.selectionEnd;
+    if (a == null || b == null) return;
+    if (a === b) selAnchor = a;
+    else if (selAnchor !== a && selAnchor !== b) selAnchor = a;
+    doc.cursor = a;
     render();
-    if (pin) followCaret();
+    if (pin && !paperDrag) followCaret();
     quietSave();
   });
   paperWindow.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    if (event.target.closest && event.target.closest('button, a, input, textarea')) return;
+    closeEditMenu();
+    try { DaktiloAudio.start(); } catch (err) { /* the phone may still be muted */ }
     if (!started) begin();
-    const pos = pointToCursor(event.clientX, event.clientY);
-    catcher.focus();
-    if (pos == null) return;
-    const next = Math.max(0, Math.min(pos, catcher.value.length));
-    catcher.setSelectionRange(next, next);
-    pin = true;
-    render();
-    followCaret();
+    focusCatcher();
+    if (event.pointerType !== 'touch') {
+      try { paperWindow.setPointerCapture(event.pointerId); } catch (err) { /* the pointer can leave early */ }
+    }
+    if (event.pointerType === 'mouse') event.preventDefault();
+    const pos = cursorFromPoint(event.clientX, event.clientY);
+    const anchor = event.shiftKey ? selAnchor : pos;
+    setPaperRange(anchor, pos);
+    paperDrag = {
+      pointerId: event.pointerId,
+      anchor: anchor,
+      pos: pos,
+      detail: event.detail || 1,
+      shift: event.shiftKey,
+      x0: event.clientX,
+      y0: event.clientY,
+      x: event.clientX,
+      y: event.clientY,
+      moved: false,
+      frame: 0,
+    };
+  });
+  document.addEventListener('pointermove', (event) => {
+    if (!paperDrag || event.pointerId !== paperDrag.pointerId) return;
+    if (!paperDrag.moved) {
+      const dx = event.clientX - paperDrag.x0;
+      const dy = event.clientY - paperDrag.y0;
+      if (dx * dx + dy * dy < 25) return;
+      if (event.pointerType === 'touch' && Math.abs(dy) > Math.abs(dx) + 4) {
+        finishPaperDrag(false);
+        return;
+      }
+      paperDrag.moved = true;
+      try { paperWindow.setPointerCapture(event.pointerId); } catch (err) { /* already captured */ }
+    }
+    event.preventDefault();
+    paperDrag.x = event.clientX;
+    paperDrag.y = event.clientY;
+    if (!paperDrag.frame) paperDrag.frame = requestAnimationFrame(stepPaperDrag);
+  });
+  document.addEventListener('pointerup', (event) => {
+    if (!paperDrag || event.pointerId !== paperDrag.pointerId) return;
+    finishPaperDrag(true);
+  });
+  document.addEventListener('pointercancel', (event) => {
+    if (!paperDrag || event.pointerId !== paperDrag.pointerId) return;
+    finishPaperDrag(false);
+  });
+  paperWindow.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    if (!started) begin();
+    focusCatcher();
+    const pos = cursorFromPoint(event.clientX, event.clientY);
+    const a = catcher.selectionStart;
+    const b = catcher.selectionEnd;
+    const inside = a !== b && pos >= Math.min(a, b) && pos <= Math.max(a, b);
+    if (!inside) setPaperRange(pos, pos);
+    openEditMenu(event.clientX, event.clientY);
+  });
+  paperWindow.addEventListener('scroll', () => closeEditMenu(), { passive: true });
+  document.addEventListener('copy', (event) => {
+    if (!started || foreignField(event.target) || foreignField(document.activeElement)) return;
+    const text = paperSelectionText();
+    if (!text || !event.clipboardData) return;
+    event.preventDefault();
+    event.clipboardData.setData('text/plain', text);
+  });
+  document.addEventListener('cut', (event) => {
+    if (!started || foreignField(event.target) || foreignField(document.activeElement)) return;
+    const text = paperSelectionText();
+    if (!text || !event.clipboardData) return;
+    event.preventDefault();
+    event.clipboardData.setData('text/plain', text);
+    editCut = true;
+    clearSelectionText();
+    feedback('backspace');
+  });
+  const editMenu = document.getElementById('edit-menu');
+  if (editMenu) {
+    editMenu.addEventListener('pointerdown', (event) => {
+      event.stopPropagation();
+    });
+    editMenu.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+    });
+    editMenu.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button || button.disabled) return;
+      const act = button.dataset.act;
+      closeEditMenu();
+      focusCatcher();
+      if (act === 'copy') {
+        const text = paperSelectionText();
+        let copied = false;
+        try { copied = document.execCommand('copy'); } catch (err) { copied = false; }
+        if (!copied && text && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+      } else if (act === 'cut') {
+        editCut = false;
+        const text = paperSelectionText();
+        try { document.execCommand('cut'); } catch (err) { /* the cut event handles it when it fires */ }
+        if (!editCut && text) {
+          if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
+          clearSelectionText();
+          feedback('backspace');
+        }
+      } else if (act === 'paste') {
+        const read = navigator.clipboard && navigator.clipboard.readText ? navigator.clipboard.readText() : Promise.reject();
+        read.then((text) => plainPaste(text)).catch(() => {});
+      } else if (act === 'all') {
+        selAnchor = 0;
+        try { catcher.setSelectionRange(0, catcher.value.length); } catch (err) { /* nothing to select */ }
+        render();
+      }
+    });
+  }
+  document.addEventListener('pointerdown', (event) => {
+    if (!editMenu || editMenu.hidden || editMenu.contains(event.target)) return;
+    closeEditMenu();
   });
   paperWindow.addEventListener('wheel', () => { pin = false; }, { passive: true });
   titleInput.addEventListener('input', () => {
@@ -3484,34 +4380,53 @@ function bind() {
     }
   });
   titleInput.addEventListener('blur', updateMeta);
-  document.querySelectorAll('.times button[data-time]').forEach((button) => {
+  const timeToggle = document.getElementById('time-toggle');
+  if (timeToggle) {
+    timeToggle.addEventListener('click', () => {
+      if (!started) begin();
+      setTimeOpen(!timeOpen);
+    });
+  }
+  document.querySelectorAll('#time-menu button[data-time]').forEach((button) => {
     button.addEventListener('click', () => {
       if (!started) begin();
       chooseTime(button.dataset.time);
       catcher.focus();
     });
   });
-  document.getElementById('quiet').addEventListener('click', () => {
-    if (!started) begin();
-    setQuiet(!quiet);
-    catcher.focus();
-  });
-  document.getElementById('open-sound').addEventListener('click', () => {
-    if (!started) begin();
-    const open = !mixerPanel.classList.contains('open');
-    if (open) {
-      setScriptOpen(false);
-      localStorage.setItem('pencere-onu-ses', '1');
-      soundBtn.classList.remove('hint');
-      placeOpen = false;
-      renderPlace();
-    }
-    setPanel(mixerPanel, open);
-    if (!open) catcher.focus();
-  });
-  document.getElementById('close-mixer').addEventListener('click', () => {
-    setPanel(mixerPanel, false);
-    catcher.focus();
+  if (soundOpenBtn) {
+    soundOpenBtn.addEventListener('click', () => {
+      if (!started) begin();
+      try { DaktiloAudio.start(); } catch (err) { /* the slider still opens */ }
+      const next = !soundOpen;
+      if (next) setScriptOpen(false);
+      setSoundOpen(next);
+      if (next && soundLevel) soundLevel.focus();
+    });
+  }
+  if (soundLevel) {
+    soundLevel.addEventListener('input', () => {
+      try { DaktiloAudio.start(); } catch (err) { /* the number still updates */ }
+      DaktiloAudio.set('daktilo', Number(soundLevel.value) / 100);
+      paintSound();
+      scheduleSave();
+    });
+    soundLevel.addEventListener('change', () => catcher.focus());
+  }
+  const weatherToggle = document.getElementById('weather-toggle');
+  if (weatherToggle) {
+    weatherToggle.addEventListener('click', () => {
+      if (!started) begin();
+      setWeatherOpen(!weatherOpen);
+    });
+  }
+  document.querySelectorAll('#weather-menu button[data-weather]').forEach((button) => {
+    button.addEventListener('click', () => {
+      if (!started) begin();
+      setWeather(button.dataset.weather);
+      setWeatherOpen(false);
+      catcher.focus();
+    });
   });
   document.getElementById('script-new').addEventListener('click', () => {
     if (!started) begin();
@@ -3540,12 +4455,8 @@ function bind() {
     if (!started) begin();
     const next = !scriptOpen;
     setScriptOpen(next);
-    if (next) setPanel(mixerPanel, false);
+    if (next) setSoundOpen(false);
     catcher.focus();
-  });
-  document.getElementById('script-add').addEventListener('click', () => {
-    if (!started) begin();
-    turnPage();
   });
   document.getElementById('sheet-output').addEventListener('click', () => {
     if (!started) begin();
@@ -3564,11 +4475,9 @@ function bind() {
     if (scriptOpen && !event.target.closest('#script-panel, #script-open')) {
       setScriptOpen(false);
     }
-    if (mixerPanel.classList.contains('open') && !event.target.closest('#mixer, #open-sound')) {
-      setPanel(mixerPanel, false);
-      const field = event.target.closest && event.target.closest('input, textarea, select');
-      if (started && !field) catcher.focus();
-    }
+    if (timeOpen && !event.target.closest('#daytime')) setTimeOpen(false);
+    if (weatherOpen && !event.target.closest('#weather')) setWeatherOpen(false);
+    if (soundOpen && !event.target.closest('#sound-open, #sound-pop')) setSoundOpen(false);
   });
   document.getElementById('backup').addEventListener('click', exportShelf);
   document.getElementById('restore').addEventListener('click', () => {
@@ -3586,6 +4495,27 @@ function bind() {
   bookcase.addEventListener('click', openShelf);
   if (canvasHang) canvasHang.addEventListener('click', openCanvas);
   if (canvasPin) canvasPin.addEventListener('click', toggleCanvasPin);
+  const canvasPrev = document.getElementById('canvas-prev');
+  const canvasNext = document.getElementById('canvas-next');
+  if (canvasPrev) canvasPrev.addEventListener('click', () => stepCanvas(-1));
+  if (canvasNext) canvasNext.addEventListener('click', () => stepCanvas(1));
+  const canvasStage = document.getElementById('canvas-stage');
+  if (canvasStage) {
+    let canvasSwipe = null;
+    canvasStage.addEventListener('pointerdown', (event) => {
+      if (event.target.closest && event.target.closest('button')) return;
+      canvasSwipe = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    });
+    canvasStage.addEventListener('pointerup', (event) => {
+      if (!canvasSwipe || canvasSwipe.id !== event.pointerId) return;
+      const dx = event.clientX - canvasSwipe.x;
+      const dy = event.clientY - canvasSwipe.y;
+      canvasSwipe = null;
+      if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) + 8) return;
+      stepCanvas(dx < 0 ? 1 : -1);
+    });
+    canvasStage.addEventListener('pointercancel', () => { canvasSwipe = null; });
+  }
   const canvasClose = document.getElementById('canvas-close');
   if (canvasClose) canvasClose.addEventListener('click', closeCanvas);
   const canvasVeil = document.querySelector('.canvas-veil');
@@ -3625,7 +4555,7 @@ function bind() {
     image.addEventListener('load', refreshPhoto);
   });
   document.addEventListener('visibilitychange', () => {
-    syncRainLoop();
+    syncWeatherLoop();
     if (!document.hidden) paintMantel();
   });
   window.addEventListener('resize', () => {
@@ -3633,25 +4563,19 @@ function bind() {
     sizeRain();
     clampLayout();
     if (!booting) persist();
+    clearTimeout(flowTimer);
+    flowTimer = setTimeout(() => {
+      const doc = active();
+      if (!doc || flowing || booting) return;
+      render();
+      flowPiece(doc, catcher.selectionStart || 0, catcher.selectionEnd || 0, true);
+      followCaret();
+    }, 180);
   });
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', fitPhone);
     window.visualViewport.addEventListener('scroll', fitPhone);
   }
-  let lastPointer = null;
-  document.addEventListener('pointermove', (event) => {
-    if (!document.documentElement.dataset.writing) {
-      lastPointer = { x: event.clientX, y: event.clientY };
-      return;
-    }
-    if (!lastPointer) lastPointer = { x: event.clientX, y: event.clientY };
-    const dx = event.clientX - lastPointer.x;
-    const dy = event.clientY - lastPointer.y;
-    if (dx * dx + dy * dy < 36) return;
-    lastPointer = { x: event.clientX, y: event.clientY };
-    if (Date.now() - writingAt < 450) return;
-    delete document.documentElement.dataset.writing;
-  });
 }
 
 function init() {
@@ -3665,17 +4589,14 @@ function init() {
   buildKeys();
   buildBars();
   buildStars();
-  buildMixer();
-  setPanel(mixerPanel, false);
+  paintSound();
   applyTime(time);
-  setQuiet(quiet);
   loadDoc(active());
   renderShelf();
   rollToday();
   paintLede();
   pickCanvas();
   bind();
-  if (!localStorage.getItem('pencere-onu-ses')) soundBtn.classList.add('hint');
   booting = false;
   rollToday();
   armClock();
@@ -3688,6 +4609,8 @@ function init() {
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
       render();
+      const doc = active();
+      if (doc) flowPiece(doc, catcher.selectionStart || doc.cursor || 0, catcher.selectionEnd || doc.cursor || 0, true);
       followCaret();
       fitPhone();
       sizeRain();

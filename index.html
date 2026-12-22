@@ -1,19 +1,24 @@
 <!DOCTYPE html>
-<html lang="tr" data-time="aksam">
+<html lang="tr" data-time="aksam" data-weather="acik" data-raining="0">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
 <meta name="description" content="Pervaz. Sakin bir yazı odası. Kâğıt masada, daktilo önünde.">
 <title>Pervaz</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Courier+Prime:ital,wght@0,400;0,700;1,400&family=EB+Garamond:ital,wght@0,500;1,500&family=Literata:ital,opsz,wght@0,7..72,560;0,7..72,680;1,7..72,560&family=Outfit:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/room.css?v=22">
+<link rel="stylesheet" href="css/room.css?v=33">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23221c18'/%3E%3Crect x='6' y='8' width='20' height='12' rx='1' fill='%23f3ead7'/%3E%3Cpath d='M8 23h16v2H8z' fill='%23c6a15a'/%3E%3C/svg%3E">
 <script>
 try {
   var saved = JSON.parse(localStorage.getItem('pencere-onu-v3') || 'null');
   if (saved && saved.time) document.documentElement.dataset.time = saved.time;
+  var hava = localStorage.getItem('pencere-onu-hava');
+  if (hava === 'acik' || hava === 'kar' || hava === 'yagmur') {
+    document.documentElement.dataset.weather = hava;
+    document.documentElement.dataset.raining = hava === 'yagmur' ? '1' : '0';
+  }
   var dil = localStorage.getItem('pencere-onu-dil');
   if (dil === 'en' || dil === 'tr') document.documentElement.lang = dil;
 } catch (err) {}
@@ -54,7 +59,16 @@ try {
   <div class="canvas-veil"></div>
   <div id="canvas-card" role="dialog" aria-modal="true" aria-labelledby="canvas-title" tabindex="-1">
     <button type="button" id="canvas-close" data-i18n-aria="close" aria-label="Kapat">×</button>
-    <img id="canvas-view" alt="">
+    <div id="canvas-stage">
+      <button type="button" id="canvas-prev" data-i18n-aria="canvas.prev" aria-label="Önceki tablo">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 L8 12 l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+      </button>
+      <img id="canvas-view" alt="">
+      <button type="button" id="canvas-next" data-i18n-aria="canvas.next" aria-label="Sonraki tablo">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.5 L16 12 l-6.5 6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+      </button>
+      <span id="canvas-count"></span>
+    </div>
     <div class="canvas-copy">
       <p class="canvas-kicker" id="canvas-kicker" lang="en"></p>
       <h2 id="canvas-title"></h2>
@@ -127,6 +141,7 @@ try {
       <img class="view" data-time="aksam" alt="" src="assets/view-aksam.jpg">
       <img class="view" data-time="gece" alt="" src="assets/view-gece.jpg">
       <canvas id="rain"></canvas>
+      <div class="weather-veil"></div>
       <div class="shine"></div>
     </div>
     <div class="mullion v"></div>
@@ -144,65 +159,58 @@ try {
 </div>
 
 <div id="mantel" role="img" aria-label="Masa saati" title="Masada taşı">
-  <svg viewBox="0 0 200 270">
+  <svg viewBox="0 0 200 218">
     <defs>
       <linearGradient id="mahog" x1="0" x2="1">
         <stop offset="0" stop-color="#2a160e"></stop>
-        <stop offset="0.2" stop-color="#7a4630"></stop>
-        <stop offset="0.48" stop-color="#4a2918"></stop>
-        <stop offset="0.74" stop-color="#8a5340"></stop>
+        <stop offset="0.22" stop-color="#6e3e2c"></stop>
+        <stop offset="0.5" stop-color="#3e2416"></stop>
+        <stop offset="0.78" stop-color="#7a4a34"></stop>
         <stop offset="1" stop-color="#24140e"></stop>
       </linearGradient>
-      <linearGradient id="brassG" x1="0" y1="0" x2="0.3" y2="1">
-        <stop offset="0" stop-color="#f6e4ae"></stop>
-        <stop offset="0.42" stop-color="#c6a15a"></stop>
-        <stop offset="0.72" stop-color="#8a6428"></stop>
-        <stop offset="1" stop-color="#ead28a"></stop>
-      </linearGradient>
-      <radialGradient id="ivory" cx="0.4" cy="0.36" r="0.72">
-        <stop offset="0" stop-color="#fff9ee"></stop>
-        <stop offset="0.7" stop-color="#f1e1c2"></stop>
-        <stop offset="1" stop-color="#d8c398"></stop>
+      <radialGradient id="brassG" cx="0.36" cy="0.3" r="0.78">
+        <stop offset="0" stop-color="#f8ecc4"></stop>
+        <stop offset="0.42" stop-color="#d4b36a"></stop>
+        <stop offset="0.74" stop-color="#7a5420"></stop>
+        <stop offset="1" stop-color="#f0d48a"></stop>
+      </radialGradient>
+      <radialGradient id="ivory" cx="0.42" cy="0.36" r="0.72">
+        <stop offset="0" stop-color="#fffaf1"></stop>
+        <stop offset="0.7" stop-color="#f4e7ce"></stop>
+        <stop offset="1" stop-color="#e2d0ac"></stop>
       </radialGradient>
     </defs>
-    <ellipse cx="100" cy="262" rx="76" ry="5.5" fill="rgba(0,0,0,0.32)"></ellipse>
-    <rect x="30" y="246" width="26" height="10" rx="1.5" fill="#1a0e0a"></rect>
-    <rect x="144" y="246" width="26" height="10" rx="1.5" fill="#1a0e0a"></rect>
-    <rect x="16" y="222" width="168" height="30" rx="2" fill="url(#mahog)"></rect>
-    <rect x="24" y="228" width="152" height="2.2" fill="#e8d091" opacity="0.85"></rect>
-    <rect x="24" y="244" width="152" height="1.3" fill="#e8d091" opacity="0.4"></rect>
-    <path d="M44 224 V126 C44 64 60 38 100 32 C140 38 156 64 156 126 V224 Z" fill="url(#mahog)"></path>
-    <path d="M44 224 V126 C44 64 60 38 100 32 C140 38 156 64 156 126 V224" fill="none" stroke="#1c100c" stroke-width="3"></path>
-    <path d="M54 214 V130 C54 80 68 52 100 46 C132 52 146 80 146 130 V214" fill="none" stroke="url(#brassG)" stroke-width="2.2"></path>
-    <rect x="97" y="20" width="6" height="14" rx="1" fill="url(#brassG)"></rect>
-    <ellipse cx="100" cy="18" rx="9" ry="5.5" fill="url(#brassG)"></ellipse>
-    <circle cx="100" cy="12" r="3.2" fill="url(#brassG)"></circle>
-    <rect x="62" y="186" width="5" height="36" rx="2" fill="url(#brassG)"></rect>
-    <rect x="133" y="186" width="5" height="36" rx="2" fill="url(#brassG)"></rect>
-    <circle cx="100" cy="130" r="62" fill="url(#brassG)"></circle>
-    <circle cx="100" cy="130" r="55" fill="#5a3d16"></circle>
-    <circle cx="100" cy="130" r="52" fill="url(#ivory)"></circle>
-    <circle cx="100" cy="130" r="43" fill="none" stroke="#c4a36a" stroke-width="0.6" opacity="0.75"></circle>
+    <ellipse cx="100" cy="202" rx="48" ry="4" fill="rgba(0,0,0,0.3)"></ellipse>
+    <path d="M58 184h84a5 5 0 0 1 0 10h-84a5 5 0 0 1 0-10z" fill="#24160e"></path>
+    <path d="M50 170h100a7 7 0 0 1 0 14h-100a7 7 0 0 1 0-14z" fill="url(#mahog)" stroke="#1c100c" stroke-width="0.7"></path>
+    <path d="M62 177h76" fill="none" stroke="#e6cb88" stroke-width="0.9" opacity="0.65"></path>
+    <circle cx="100" cy="100" r="78" fill="url(#brassG)"></circle>
+    <circle cx="100" cy="100" r="78" fill="none" stroke="#5a3e16" stroke-width="1.4"></circle>
+    <circle cx="100" cy="100" r="72.5" fill="none" stroke="#f4e4b0" stroke-width="1.1" opacity="0.8"></circle>
+    <circle cx="100" cy="100" r="68.5" fill="#3a2614"></circle>
+    <circle cx="100" cy="100" r="66" fill="url(#ivory)"></circle>
+    <circle cx="100" cy="100" r="63" fill="none" stroke="#c6a56a" stroke-width="0.45" opacity="0.7"></circle>
+    <rect x="96.6" y="16" width="6.8" height="10" rx="1.4" fill="url(#brassG)"></rect>
+    <circle cx="100" cy="14.5" r="4.3" fill="url(#brassG)" stroke="#6a4c1e" stroke-width="0.6"></circle>
+    <path d="M46 64a58 58 0 0 1 70-28" fill="none" stroke="#fff6df" stroke-width="2.4" stroke-linecap="round" opacity="0.35"></path>
     <g id="dial-ticks"></g>
-    <g id="dial-nums" fill="#2a1c12" font-family="Literata, Georgia, serif" font-size="9" font-weight="650" text-anchor="middle" dominant-baseline="central"></g>
-    <ellipse cx="82" cy="108" rx="18" ry="9" fill="#fff" opacity="0.16"></ellipse>
-    <g id="hand-hour" transform="rotate(0 100 130)">
-      <path d="M100 138 C96.5 132 96 108 98.2 96 L100 86 L101.8 96 C104 108 103.5 132 100 138 Z" fill="#1a120e"></path>
+    <g id="dial-nums" fill="#2a1c12" font-family="Literata, Georgia, serif" font-size="12" font-weight="650" text-anchor="middle" dominant-baseline="central"></g>
+    <g id="hand-hour" transform="rotate(0 100 100)">
+      <path d="M100 109C97 104 96.2 84 97.6 72L100 64l2.4 8c1.4 12 .6 32-2.4 37z" fill="#1c140e"></path>
     </g>
-    <g id="hand-minute" transform="rotate(0 100 130)">
-      <path d="M100 140 C98 134 97.6 102 99.1 84 L100 72 L100.9 84 C102.4 102 102 134 100 140 Z" fill="#1a120e"></path>
+    <g id="hand-minute" transform="rotate(0 100 100)">
+      <path d="M100 114c-1.5-8-1.9-42-.8-62L100 40l.8 12c1.1 20 .7 54-.8 62z" fill="#1c140e"></path>
     </g>
-    <g id="hand-second" transform="rotate(0 100 130)">
-      <line x1="100" y1="150" x2="100" y2="76" stroke="#16304a" stroke-width="1.15" stroke-linecap="round"></line>
-      <circle cx="100" cy="98" r="3.1" fill="none" stroke="#16304a" stroke-width="0.9"></circle>
+    <g id="hand-second" transform="rotate(0 100 100)">
+      <line x1="100" y1="118" x2="100" y2="38" stroke="#1a3c5c" stroke-width="0.85" stroke-linecap="round"></line>
     </g>
-    <circle cx="100" cy="130" r="4.6" fill="url(#brassG)"></circle>
-    <circle cx="100" cy="130" r="1.8" fill="#2a1c12"></circle>
+    <circle cx="100" cy="100" r="3.5" fill="url(#brassG)"></circle>
+    <circle cx="100" cy="100" r="1.35" fill="#24160e"></circle>
   </svg>
 </div>
 
 <div id="stage" aria-hidden="true">
-  <div id="machine" data-i18n-title="drag" title="Sağa sola taşı">
+  <div id="machine">
     <div id="paper-back"></div>
     <div id="paper-window">
       <div id="sheet-date"></div>
@@ -214,7 +222,7 @@ try {
       <span id="leaf-label"></span>
       <button type="button" id="leaf-next" data-i18n="leaf.next">Sonraki</button>
     </div>
-    <div id="roller-wrap">
+    <div id="roller-wrap" data-i18n-title="drag" title="Sağa sola taşı">
       <div class="knob" id="knob-l"></div>
       <div id="roller"></div>
       <div class="knob" id="knob-r"></div>
@@ -227,8 +235,6 @@ try {
         <span data-i18n="settings">Ayarlar</span>
       </button>
       <div id="script-panel" hidden>
-        <button type="button" id="script-new" data-i18n="page.new">Yeni sayfa</button>
-        <button type="button" id="script-add" data-i18n="page.add" data-i18n-title="page.add.title" title="Bu yazıya yeni bir sayfa ekle">Sayfa ekle</button>
         <div class="script-row">
           <span data-i18n="font">Yazı tipi</span>
           <div class="script-choices" data-key="font">
@@ -286,17 +292,28 @@ try {
         </div>
       </div>
       <div id="sheet-tools">
-        <button type="button" id="sheet-output" data-i18n-title="page.pull.title" title="Bu sayfayı metin dosyası olarak indir">
-          <span class="rivet" aria-hidden="true"></span>
-          <span data-i18n="page.pull">Çıktı</span>
+        <button type="button" id="sound-open" aria-expanded="false" aria-controls="sound-pop" data-i18n-aria="sound" data-i18n-title="sound" title="Ses" aria-label="Ses">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M4.5 9.2h3.1L11.2 5.8v12.4l-3.6-3.4H4.5z"/>
+            <path class="wave" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M14.2 9.1a3.4 3.4 0 0 1 0 5.8M16.6 7a6 6 0 0 1 0 10"/>
+            <path class="slash" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M14.2 9.4 19 15.6"/>
+          </svg>
         </button>
-        <button type="button" id="sheet-delete" data-i18n-title="page.delete.title" title="Açık sayfayı sil">
-          <span class="rivet" aria-hidden="true"></span>
-          <span data-i18n="page.delete">Sil</span>
+        <div id="sound-pop" hidden>
+          <input id="sound-level" type="range" min="0" max="100" value="92" data-i18n-aria="slider.daktilo" aria-label="Daktilo">
+        </div>
+        <button type="button" id="script-new" data-i18n-aria="page.new" data-i18n-title="page.new" title="Yeni sayfa">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M5 3.2h9.2L19.6 8.4V20.8H5z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M14 3.5V8.6h5.2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9.6 13.4h5.2M12.2 10.8v5.2"/></svg>
+        </button>
+        <button type="button" id="sheet-output" data-i18n-aria="page.pull" data-i18n-title="page.pull.title" title="Bu sayfayı metin dosyası olarak indir">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6.4 3h11.2v7.4H6.4z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8.6 5.4h6.8M8.6 7.6h4.4"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 10.8v8M8.4 15.6 12 19.4l3.6-3.8"/></svg>
+        </button>
+        <button type="button" id="sheet-delete" data-i18n-aria="page.delete" data-i18n-title="page.delete.title" title="Açık sayfayı sil">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 7.2h14M9.2 7.1V4.6h5.6v2.5M7.6 7.3l.9 12.2h6.9l.9-12.2"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M10.4 10.6v5.4M13.6 10.6v5.4"/></svg>
         </button>
       </div>
     </div>
-    <div id="basket">
+    <div id="basket" data-i18n-title="drag" title="Sağa sola taşı">
       <div id="bars"></div>
       <div id="ribbon"></div>
     </div>
@@ -317,30 +334,61 @@ try {
     </div>
     <p class="meta"><span id="stats">0 kelime</span> · <span id="today">bugün 0</span> · <span id="save-state" data-i18n="save.ready">hazır</span></p>
   </div>
-  <div class="times" role="radiogroup" data-i18n-aria="time.label" aria-label="Günün saati">
-    <button type="button" data-time="sabah" role="radio" data-i18n="time.sabah">Sabah</button>
-    <button type="button" data-time="gun" role="radio" data-i18n="time.gun">Öğlen</button>
-    <button type="button" data-time="aksam" role="radio" data-i18n="time.aksam">Akşam</button>
-    <button type="button" data-time="gece" role="radio" data-i18n="time.gece">Gece</button>
-  </div>
   <div class="top-actions">
-    <button type="button" id="quiet" aria-pressed="false" data-i18n="focus">Odak</button>
-    <button type="button" id="open-sound" data-i18n="sound">Ses</button>
+    <div id="daytime" class="daytime">
+      <button type="button" id="time-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="time-menu" data-i18n-aria="time.menu" aria-label="Zaman">
+        <svg data-mark="sabah" viewBox="0 0 24 24" aria-hidden="true" hidden><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 17h16"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M7.2 17a4.8 4.8 0 0 1 9.6 0"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 5.2v2.2M7.4 9.1l1.5 1.5M16.6 9.1l-1.5 1.5"/></svg>
+        <svg data-mark="gun" viewBox="0 0 24 24" aria-hidden="true" hidden><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.4v2.2M12 18.4v2.2M3.4 12h2.2M18.4 12h2.2M6.1 6.1l1.6 1.6M16.3 16.3l1.6 1.6M17.9 6.1l-1.6 1.6M7.7 16.3l-1.6 1.6"/></svg>
+        <svg data-mark="aksam" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M3.5 17.5h17"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8 17.5a4 4 0 0 1 8 0"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 8.2v2M5.8 12.4l1.6 1M18.2 12.4l-1.6 1"/></svg>
+        <svg data-mark="gece" viewBox="0 0 24 24" aria-hidden="true" hidden><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14.8 4.2a6.6 6.6 0 1 0 5 10.6A5.4 5.4 0 0 1 14.8 4.2z"/></svg>
+        <span id="time-label" data-i18n="time.aksam">Akşam</span>
+      </button>
+      <div id="time-menu" role="menu" hidden>
+        <button type="button" role="menuitemradio" data-time="sabah" aria-checked="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 17h16"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M7.2 17a4.8 4.8 0 0 1 9.6 0"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 5.2v2.2M7.4 9.1l1.5 1.5M16.6 9.1l-1.5 1.5"/></svg>
+          <span data-i18n="time.sabah">Sabah</span>
+        </button>
+        <button type="button" role="menuitemradio" data-time="gun" aria-checked="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.4v2.2M12 18.4v2.2M3.4 12h2.2M18.4 12h2.2M6.1 6.1l1.6 1.6M16.3 16.3l1.6 1.6M17.9 6.1l-1.6 1.6M7.7 16.3l-1.6 1.6"/></svg>
+          <span data-i18n="time.gun">Öğlen</span>
+        </button>
+        <button type="button" role="menuitemradio" data-time="aksam" aria-checked="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M3.5 17.5h17"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8 17.5a4 4 0 0 1 8 0"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 8.2v2M5.8 12.4l1.6 1M18.2 12.4l-1.6 1"/></svg>
+          <span data-i18n="time.aksam">Akşam</span>
+        </button>
+        <button type="button" role="menuitemradio" data-time="gece" aria-checked="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14.8 4.2a6.6 6.6 0 1 0 5 10.6A5.4 5.4 0 0 1 14.8 4.2z"/></svg>
+          <span data-i18n="time.gece">Gece</span>
+        </button>
+      </div>
+    </div>
+    <div id="weather" class="weather">
+      <button type="button" id="weather-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="weather-menu" data-i18n-aria="weather" aria-label="Hava">
+        <svg data-mark="acik" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.4v2.2M12 18.4v2.2M3.4 12h2.2M18.4 12h2.2M6.1 6.1l1.6 1.6M16.3 16.3l1.6 1.6M17.9 6.1l-1.6 1.6M7.7 16.3l-1.6 1.6"/></svg>
+        <svg data-mark="yagmur" viewBox="0 0 24 24" aria-hidden="true" hidden><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M7.4 14.4h8a3 3 0 0 0 .4-6 3.9 3.9 0 0 0-7.4-.9 2.7 2.7 0 0 0-1 6.9z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8.6 16.8 7.5 19.2M12 16.6l-1.1 2.4M15.4 16.8 14.3 19.2"/></svg>
+        <svg data-mark="kar" viewBox="0 0 24 24" aria-hidden="true" hidden><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.6v16.8M5.2 7.4l13.6 9.2M18.8 7.4 5.2 16.6"/></svg>
+        <span id="weather-label" data-i18n="weather.clear">Açık</span>
+      </button>
+      <div id="weather-menu" role="menu" hidden>
+        <button type="button" role="menuitemradio" data-weather="acik" aria-checked="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.4v2.2M12 18.4v2.2M3.4 12h2.2M18.4 12h2.2M6.1 6.1l1.6 1.6M16.3 16.3l1.6 1.6M17.9 6.1l-1.6 1.6M7.7 16.3l-1.6 1.6"/></svg>
+          <span data-i18n="weather.clear">Açık</span>
+        </button>
+        <button type="button" role="menuitemradio" data-weather="yagmur" aria-checked="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M7.4 14.4h8a3 3 0 0 0 .4-6 3.9 3.9 0 0 0-7.4-.9 2.7 2.7 0 0 0-1 6.9z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M8.6 16.8 7.5 19.2M12 16.6l-1.1 2.4M15.4 16.8 14.3 19.2"/></svg>
+          <span data-i18n="weather.rain">Yağmur</span>
+        </button>
+        <button type="button" role="menuitemradio" data-weather="kar" aria-checked="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 3.6v16.8M5.2 7.4l13.6 9.2M18.8 7.4 5.2 16.6"/></svg>
+          <span data-i18n="weather.snow">Kar</span>
+        </button>
+      </div>
+    </div>
     <button type="button" id="full" data-i18n-aria="full" aria-label="Tam ekran">
       <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M4 9V4h5v2H6v3H4zm10-5h5v5h-2V6h-3V4zM6 15H4v5h5v-2H6v-3zm12 0h2v5h-5v-2h3v-3z"/></svg>
     </button>
   </div>
 </header>
-
-<aside id="mixer" class="panel" data-i18n-aria="sound.title" aria-label="Oda sesi">
-  <div class="panel-head">
-    <h2 data-i18n="sound.title">Oda sesi</h2>
-    <button type="button" id="close-mixer" data-i18n-aria="close" aria-label="Kapat">×</button>
-  </div>
-  <div id="presets" class="presets"></div>
-  <div id="sliders"></div>
-  <p class="fine" data-i18n="sound.note">Sesler bu sayfada çalar. Ctrl+S kaydeder, Esc bu paneli kapatır.</p>
-</aside>
 
 <div id="corner">
   <div id="lang" role="group" aria-label="Dil">
@@ -427,11 +475,17 @@ try {
 </div>
 
 <div id="toast" role="status"></div>
+<div id="edit-menu" hidden role="menu">
+  <button type="button" data-act="cut" data-i18n="edit.cut">Kes</button>
+  <button type="button" data-act="copy" data-i18n="edit.copy">Kopyala</button>
+  <button type="button" data-act="paste" data-i18n="edit.paste">Yapıştır</button>
+  <button type="button" data-act="all" data-i18n="edit.all">Tümünü seç</button>
+</div>
 <textarea id="catcher" data-i18n-aria="catcher" aria-label="Notun" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
-<script src="js/audio.js"></script>
+<script src="js/audio.js?v=5"></script>
 <script src="js/paintings.js?v=7"></script>
 <script src="js/paintings-en.js?v=1"></script>
-<script src="js/i18n.js?v=8"></script>
-<script src="js/app.js?v=18"></script>
+<script src="js/i18n.js?v=14"></script>
+<script src="js/app.js?v=32"></script>
 </body>
 </html>
