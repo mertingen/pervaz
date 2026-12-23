@@ -10,19 +10,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Courier+Prime:ital,wght@0,400;0,700;1,400&family=EB+Garamond:ital,wght@0,500;1,500&family=Literata:ital,opsz,wght@0,7..72,560;0,7..72,680;1,7..72,560&family=Outfit:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/room.css?v=33">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23221c18'/%3E%3Crect x='6' y='8' width='20' height='12' rx='1' fill='%23f3ead7'/%3E%3Cpath d='M8 23h16v2H8z' fill='%23c6a15a'/%3E%3C/svg%3E">
-<script>
-try {
-  var saved = JSON.parse(localStorage.getItem('pencere-onu-v3') || 'null');
-  if (saved && saved.time) document.documentElement.dataset.time = saved.time;
-  var hava = localStorage.getItem('pencere-onu-hava');
-  if (hava === 'acik' || hava === 'kar' || hava === 'yagmur') {
-    document.documentElement.dataset.weather = hava;
-    document.documentElement.dataset.raining = hava === 'yagmur' ? '1' : '0';
-  }
-  var dil = localStorage.getItem('pencere-onu-dil');
-  if (dil === 'en' || dil === 'tr') document.documentElement.lang = dil;
-} catch (err) {}
-</script>
+<script src="js/boot.js?v=1"></script>
 </head>
 <body>
 <svg id="filters" width="0" height="0" aria-hidden="true">
@@ -420,7 +408,7 @@ try {
         <ul class="door-notes">
           <li data-i18n="door.note1">Kayıt olursan yazıların hesabına kaydolur. Aynı rumuz ve parolayla başka bir cihazdan da açabilirsin.</li>
           <li data-i18n="door.note2">Üye olmadan devam edersen yazı yalnız bu tarayıcıda kalır. Sunucuya gitmez. Tarayıcı verisini silersen yazı da silinir.</li>
-          <li data-i18n="door.note3">Hesaptaki yazılar şifrelidir. Rumuzun ve parolan düz metin olarak saklanmaz. E-postayı burada sormayız. Hesap açılınca bir adres bırakabilirsin. Parolanı unutursan yenileme bağlantısı yalnız o adrese gider.</li>
+          <li data-i18n="door.note3">Yazıların kilitli saklanır. Veritabanında ya da başka bir yerde okunabilir saklanmaz. Rumuzun ve parolan da açık durmaz. Parolanı unutursan bağlantı yalnız o adrese gelir. Yeni parolayı yazarsın, yazıların kaybolmaz.</li>
         </ul>
         <p id="door-note" role="status"></p>
         <div class="door-actions">
@@ -485,7 +473,7 @@ try {
 <script src="js/audio.js?v=5"></script>
 <script src="js/paintings.js?v=7"></script>
 <script src="js/paintings-en.js?v=1"></script>
-<script src="js/i18n.js?v=14"></script>
-<script src="js/app.js?v=32"></script>
+<script src="js/i18n.js?v=20"></script>
+<script src="js/app.js?v=34"></script>
 </body>
 </html>

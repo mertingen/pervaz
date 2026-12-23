@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Pervaz: oda dosyaları ve hesaba bağlı arşiv."""
 
+import sys
 import base64
 import hashlib
+import hmac
 import json
 import os
 import posixpath
 import re
 import secrets
 import smtplib
+import ssl
 import threading
 import time
 from collections import deque
 from email.message import EmailMessage
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pymongo import MongoClient, ReturnDocument
@@ -55,7 +58,12 @@ def bind_host():
 
 
 HOST = bind_host()
-PORT = int(os.environ.get('PORT', '8765'))
+try:
+    PORT = int(os.environ.get('PORT', '8765'))
+except ValueError:
+    PORT = 8765
+if PORT < 1 or PORT > 65535:
+    PORT = 8765
 PUBLIC_URL = os.environ.get('ODA_PUBLIC_URL', 'http://127.0.0.1:%s' % PORT).rstrip('/')
 SESSION_SECONDS = 30 * 24 * 60 * 60
 RESET_SECONDS = 60 * 60
@@ -84,10 +92,15 @@ class RateGate:
             cutoff = now - window
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
-            if len(self.hits) > 2000:
+            if len(self.hits) > 4000:
                 stale = [name for name, queued in self.hits.items() if name != key and (not queued or queued[-1] < now - 3600)]
                 for name in stale:
                     self.hits.pop(name, None)
+            if len(self.hits) > 4000:
+                ranked = sorted(self.hits, key=lambda name: self.hits[name][-1] if self.hits[name] else 0)
+                for name in ranked[:len(self.hits) - 2000]:
+                    if name != key:
+                        self.hits.pop(name, None)
             if len(bucket) >= limit:
                 return False
             bucket.append(now)
@@ -95,11 +108,6 @@ class RateGate:
 
 
 GATE = RateGate()
-ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
-TIMES = ('sabah', 'gun', 'aksam', 'gece')
-VOLUME_NAMES = (
-    'daktilo', 'master', 'rain', 'forest', 'ocean', 'fire', 'cafe', 'white', 'pink', 'brown',
-)
 
 
 def as_bytes(value):
@@ -137,11 +145,21 @@ def next_id(name):
     return int(doc['n'])
 
 
+def open_mongo(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or '').lower()
+    local = host in ('127.0.0.1', 'localhost', '::1')
+    options = {'serverSelectionTimeoutMS': 8000, 'appname': 'pervaz'}
+    if parsed.scheme == 'mongodb' and not local:
+        options['tls'] = True
+    return MongoClient(url, **options)
+
+
 def init_db():
     global CLIENT, DB
     if not MONGO_URL:
         raise SystemExit('ODA_MONGO_URL yok')
-    CLIENT = MongoClient(MONGO_URL, serverSelectionTimeoutMS=8000)
+    CLIENT = open_mongo(MONGO_URL)
     CLIENT.admin.command('ping')
     DB = CLIENT[MONGO_DB_NAME]
     DB.users.create_index('name_hash', unique=True)
@@ -152,15 +170,6 @@ def init_db():
     )
     DB.sessions.create_index('user_id')
     DB.resets.create_index('user_id')
-
-
-def clean_id(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if not ID_RE.fullmatch(value):
-        return None
-    return value
 
 
 def clean_name(value):
@@ -324,9 +333,34 @@ def token_hash(token):
     return hashlib.sha256(token.encode('utf-8')).hexdigest()
 
 
+def same_bytes(left, right):
+    if not isinstance(left, (bytes, bytearray)) or not isinstance(right, (bytes, bytearray)):
+        return False
+    if not left or len(left) != len(right):
+        return False
+    return secrets.compare_digest(bytes(left), bytes(right))
+
+
+def cover_salt(name_hash):
+    return hmac.new(load_pepper(), name_hash.encode('ascii'), hashlib.sha256).digest()[:16]
+
+
+def mail_text(value):
+    if not isinstance(value, str):
+        return ''
+    text = value.strip()
+    if not text or any(char in text for char in '\r\n\x00'):
+        return ''
+    return text
+
+
 def smtp_ready():
-    host = os.environ.get('ODA_SMTP_HOST', '').strip()
-    sender = os.environ.get('ODA_SMTP_FROM', '').strip()
+    host = mail_text(os.environ.get('ODA_SMTP_HOST', ''))
+    sender = mail_text(os.environ.get('ODA_SMTP_FROM', ''))
+    raw_user = os.environ.get('ODA_SMTP_USER', '')
+    user = mail_text(raw_user)
+    if raw_user.strip() and not user:
+        return None
     if not host or not sender:
         return None
     try:
@@ -335,13 +369,17 @@ def smtp_ready():
         return None
     if port < 1 or port > 65535:
         return None
+    local = host.lower() in ('localhost', '127.0.0.1', '::1')
+    tls = os.environ.get('ODA_SMTP_TLS', '1') != '0'
+    if not tls and not local:
+        return None
     return {
         'host': host,
         'port': port,
-        'user': os.environ.get('ODA_SMTP_USER', ''),
+        'user': user,
         'password': os.environ.get('ODA_SMTP_PASSWORD', ''),
         'sender': sender,
-        'tls': os.environ.get('ODA_SMTP_TLS', '1') != '0',
+        'tls': tls,
     }
 
 
@@ -349,7 +387,7 @@ def send_reset_mail(email, token, lang='tr'):
     cfg = smtp_ready()
     if not cfg:
         return False
-    link = PUBLIC_URL + '/?reset=' + token
+    link = PUBLIC_URL + '/#reset=' + quote(token, safe='')
     english = lang == 'en'
     msg = EmailMessage()
     msg['Subject'] = 'Reset your password' if english else 'Parolayı yenile'
@@ -370,15 +408,16 @@ def send_reset_mail(email, token, lang='tr'):
             'Bağlantı bir saat sonra kapanır. Bunu sen istemediysen bu e-maili yok sayabilirsin.\n'
         )
     msg.set_content(body, charset='utf-8')
+    context = ssl.create_default_context()
     try:
         if cfg['port'] == 465:
-            client = smtplib.SMTP_SSL(cfg['host'], cfg['port'], timeout=15)
+            client = smtplib.SMTP_SSL(cfg['host'], cfg['port'], timeout=15, context=context)
         else:
             client = smtplib.SMTP(cfg['host'], cfg['port'], timeout=15)
         with client:
             client.ehlo()
             if cfg['tls'] and cfg['port'] != 465:
-                client.starttls()
+                client.starttls(context=context)
                 client.ehlo()
             if cfg['user']:
                 client.login(cfg['user'], cfg['password'])
@@ -391,197 +430,40 @@ def send_reset_mail(email, token, lang='tr'):
 def as_int(value, default=0):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return int(value)
-
-
-def as_bool(value):
-    return 1 if value is True or value == 1 else 0
-
-
-def clean_point(value):
-    if not isinstance(value, dict):
-        return None
-    x = value.get('x')
-    y = value.get('y')
-    if isinstance(x, bool) or isinstance(y, bool):
-        return None
-    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
-        return None
-    return {'x': x, 'y': y}
-
-
-def clean_layout(value):
-    layout = {'machineX': 0, 'cup': None, 'mantel': None}
-    if not isinstance(value, dict):
-        return layout
-    if not isinstance(value.get('machineX'), bool) and isinstance(value.get('machineX'), (int, float)):
-        layout['machineX'] = value['machineX']
-    layout['cup'] = clean_point(value.get('cup'))
-    layout['mantel'] = clean_point(value.get('mantel'))
-    return layout
-
-
-def clean_volumes(value):
-    volumes = {}
-    if not isinstance(value, dict):
-        return volumes
-    for name in VOLUME_NAMES:
-        level = value.get(name)
-        if isinstance(level, bool) or not isinstance(level, (int, float)):
-            continue
-        volumes[name] = max(0, min(1, float(level)))
-    return volumes
-
-
-def clean_choice(value, allowed, default):
-    return value if value in allowed else default
-
-
-def clean_script(value):
-    raw = value if isinstance(value, dict) else {}
-    return {
-        'font': clean_choice(raw.get('font'), ('daktilo', 'kitap', 'mektup'), 'daktilo'),
-        'size': clean_choice(raw.get('size'), ('kucuk', 'orta', 'buyuk'), 'orta'),
-        'leading': clean_choice(raw.get('leading'), ('sik', 'orta', 'ferah'), 'orta'),
-        'measure': clean_choice(raw.get('measure'), ('dar', 'orta', 'genis'), 'orta'),
-        'rule': raw.get('rule') is True,
-        'bell': raw.get('bell') is not False,
-        'ink': 'kirmizi' if raw.get('ink') == 'kirmizi' else 'siyah',
-    }
-
-
-def clean_room(payload):
-    if not isinstance(payload, dict):
-        return None
-    folders = []
-    seen_folders = set()
-    raw_folders = payload.get('folders') if isinstance(payload.get('folders'), list) else []
-    for index, raw in enumerate(raw_folders[:200]):
-        if not isinstance(raw, dict):
-            continue
-        folder_id = clean_id(raw.get('id'))
-        name = raw.get('name')
-        if not folder_id or folder_id in seen_folders or not isinstance(name, str):
-            continue
-        name = name.strip()[:40]
-        if not name:
-            continue
-        seen_folders.add(folder_id)
-        folders.append({'id': folder_id, 'name': name, 'position': len(folders)})
-    docs = []
-    seen_docs = set()
-    raw_docs = payload.get('docs') if isinstance(payload.get('docs'), list) else []
-    for raw in raw_docs[:2000]:
-        if not isinstance(raw, dict) or not isinstance(raw.get('body'), str):
-            continue
-        doc_id = clean_id(raw.get('id'))
-        if not doc_id or doc_id in seen_docs:
-            continue
-        seen_docs.add(doc_id)
-        folder_id = clean_id(raw.get('folderId'))
-        if folder_id not in seen_folders:
-            folder_id = None
-        piece_id = clean_id(raw.get('pieceId'))
-        title = raw.get('title') if isinstance(raw.get('title'), str) else ''
-        docs.append({
-            'id': doc_id,
-            'title': title[:80],
-            'custom_title': as_bool(raw.get('customTitle')),
-            'body': raw.get('body')[:400000],
-            'cursor_at': max(0, as_int(raw.get('cursor'))),
-            'updated': as_int(raw.get('updated'), int(time.time() * 1000)),
-            'folder_id': folder_id,
-            'shelved': as_bool(raw.get('shelved')),
-            'piece_id': piece_id,
-            'sheet_no': max(1, as_int(raw.get('sheetNo'), 1)),
-            'position': len(docs),
-        })
-    active_id = clean_id(payload.get('activeId'))
-    if active_id not in seen_docs:
-        active_id = docs[0]['id'] if docs else None
-    clock = payload.get('time') if payload.get('time') in TIMES else 'aksam'
-    mode = payload.get('timeMode') if payload.get('timeMode') in ('auto', 'manual') else 'manual'
-    today = payload.get('today') if isinstance(payload.get('today'), dict) else {}
-    today_day = today.get('day') if isinstance(today.get('day'), str) else ''
-    return {
-        'active_id': active_id,
-        'time': clock,
-        'time_mode': mode,
-        'quiet': as_bool(payload.get('quiet')),
-        'backed_at': as_int(payload.get('backedAt')) if isinstance(payload.get('backedAt'), (int, float)) and not isinstance(payload.get('backedAt'), bool) else None,
-        'today_day': today_day[:12],
-        'today_words': max(0, as_int(today.get('words'))),
-        'layout': clean_layout(payload.get('layout')),
-        'volumes': clean_volumes(payload.get('volumes')),
-        'script': clean_script(payload.get('script')),
-        'saved_at': max(0, as_int(payload.get('savedAt'))),
-        'folders': folders,
-        'docs': docs,
-    }
-
-
-def stored_json(value):
-    if value is None:
-        return None
-    if isinstance(value, (dict, list)):
-        return value
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            return None
-    return None
+    number = int(value)
+    if number > 10 ** 15 or number < -(10 ** 15):
+        return default
+    return number
 
 
 def room_json(user_id):
-    settings = DB.rooms.find_one({'_id': user_id})
+    settings = DB.rooms.find_one({'_id': user_id}, {'vault': 1, 'saved_at': 1})
     if not settings:
         return {'empty': True}
-    folders = [
-        {'id': row['id'], 'name': row['name']}
-        for row in (settings.get('folders') or [])
-    ]
-    docs = []
-    for row in settings.get('docs') or []:
-        docs.append({
-            'id': row['id'],
-            'title': row.get('title') or '',
-            'customTitle': bool(row.get('custom_title')),
-            'body': row.get('body') or '',
-            'cursor': row.get('cursor_at') or 0,
-            'updated': row.get('updated') or 0,
-            'folderId': row.get('folder_id'),
-            'shelved': bool(row.get('shelved')),
-            'pieceId': row.get('piece_id'),
-            'sheetNo': row.get('sheet_no') or 1,
-        })
-    layout = stored_json(settings.get('layout'))
-    volumes = stored_json(settings.get('volumes'))
-    script = stored_json(settings.get('script'))
-    vault = stored_json(settings.get('vault'))
+    vault = settings.get('vault')
+    if isinstance(vault, str):
+        try:
+            vault = json.loads(vault)
+        except json.JSONDecodeError:
+            vault = None
     if isinstance(vault, dict) and clean_vault(vault):
+        DB.rooms.update_one(
+            {'_id': user_id, 'docs': {'$exists': True}},
+            {'$unset': {
+                'docs': '',
+                'folders': '',
+                'active_id': '',
+                'layout': '',
+                'volumes': '',
+                'script': '',
+            }},
+        )
         return {
             'version': 3,
             'vault': {'iv': vault['iv'], 'ct': vault['ct']},
             'savedAt': settings.get('saved_at') or 0,
         }
-    if not docs and not folders:
-        return {'empty': True}
-    return {
-        'version': 3,
-        'activeId': settings.get('active_id'),
-        'time': settings.get('time'),
-        'timeMode': settings.get('time_mode'),
-        'quiet': bool(settings.get('quiet')),
-        'backedAt': settings.get('backed_at'),
-        'today': {'day': settings.get('today_day') or '', 'words': settings.get('today_words') or 0},
-        'layout': layout,
-        'volumes': volumes,
-        'script': clean_script(script),
-        'savedAt': settings.get('saved_at') or 0,
-        'folders': folders,
-        'docs': docs,
-    }
+    return {'empty': True}
 
 
 def save_vault(user_id, vault, saved_at):
@@ -593,49 +475,31 @@ def save_vault(user_id, vault, saved_at):
     )
 
 
-def save_room(user_id, room):
-    DB.rooms.replace_one(
-        {'_id': user_id},
-        {
-            '_id': user_id,
-            'active_id': room['active_id'],
-            'time': room['time'],
-            'time_mode': room['time_mode'],
-            'quiet': 1 if room['quiet'] else 0,
-            'backed_at': room['backed_at'],
-            'today_day': room['today_day'],
-            'today_words': room['today_words'],
-            'layout': room['layout'],
-            'volumes': room['volumes'],
-            'script': room['script'],
-            'saved_at': room['saved_at'] or int(time.time() * 1000),
-            'folders': room['folders'],
-            'docs': room['docs'],
-        },
-        upsert=True,
-    )
-
-
 def user_from_token(token):
-    if not token:
+    digest = token_hash(token)
+    if not digest:
         return None
-    session = DB.sessions.find_one({'_id': token})
+    session = DB.sessions.find_one({'_id': digest})
     if not session:
         return None
     if int(time.time()) - int(session.get('created') or 0) > SESSION_SECONDS:
-        DB.sessions.delete_one({'_id': token})
+        DB.sessions.delete_one({'_id': digest})
         return None
     return user_row(DB.users.find_one({'_id': session.get('user_id')}))
 
 
 def open_session(user_id):
     token = secrets.token_urlsafe(32)
-    DB.sessions.insert_one({'_id': token, 'user_id': user_id, 'created': int(time.time())})
+    DB.sessions.insert_one({'_id': token_hash(token), 'user_id': user_id, 'created': int(time.time())})
     stale = list(DB.sessions.find({'user_id': user_id}, {'_id': 1}).sort('created', -1))
     extra = [row['_id'] for row in stale[8:]]
     if extra:
         DB.sessions.delete_many({'_id': {'$in': extra}})
     return token
+
+
+def drop_sessions(user_id):
+    DB.sessions.delete_many({'user_id': user_id})
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -650,8 +514,20 @@ class Handler(SimpleHTTPRequestHandler):
         self.request.settimeout(20)
 
     def log_message(self, fmt, *args):
-        if str(args[0]).startswith('GET /api') or str(args[0]).startswith('PUT') or str(args[0]).startswith('POST'):
-            super().log_message(fmt, *args)
+        if not args:
+            return
+        line = str(args[0])
+        if '?' in line:
+            head, _, tail = line.partition('?')
+            space = tail.rfind(' ')
+            line = head + (tail[space:] if space >= 0 else '')
+        if line.startswith(('GET /api', 'POST ', 'PUT ')):
+            super().log_message(fmt, line, *args[1:])
+
+    def handle_error(self):
+        exc = sys.exc_info()[0]
+        name = exc.__name__ if exc else 'error'
+        print('İstek tamamlanamadı: %s' % name, flush=True)
 
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
@@ -663,13 +539,49 @@ class Handler(SimpleHTTPRequestHandler):
             "script-src 'self'",
             "style-src 'self' https://fonts.googleapis.com",
             "font-src 'self' https://fonts.gstatic.com",
-            "img-src 'self'",
+            "img-src 'self' data:",
+            "connect-src 'self'",
+            "object-src 'none'",
+            "frame-src 'none'",
             "base-uri 'self'",
             "form-action 'self'",
             "frame-ancestors 'none'",
         )))
-        self.send_header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+        self.send_header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
+        self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+        self.send_header('X-Permitted-Cross-Domain-Policies', 'none')
+        if PUBLIC_URL.startswith('https://'):
+            self.send_header('Strict-Transport-Security', 'max-age=15552000')
         super().end_headers()
+
+    def session_cookie(self, value, clear=False):
+        parts = [
+            'oda=' + ('' if clear else value),
+            'HttpOnly',
+            'SameSite=Strict',
+            'Path=/',
+            'Max-Age=' + ('0' if clear else str(SESSION_SECONDS)),
+        ]
+        if PUBLIC_URL.startswith('https://'):
+            parts.append('Secure')
+        return '; '.join(parts)
+
+    def origin_ok(self):
+        origin = self.headers.get('Origin', '').strip()
+        if not origin:
+            referer = self.headers.get('Referer', '').strip()
+            parsed_ref = urlparse(referer)
+            if parsed_ref.scheme and parsed_ref.netloc:
+                origin = parsed_ref.scheme + '://' + parsed_ref.netloc
+        parsed = urlparse(origin)
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            return False
+        host = self.headers.get('Host', '').strip()
+        if parsed.netloc == host:
+            return True
+        public = urlparse(PUBLIC_URL)
+        return public.scheme == parsed.scheme and public.netloc == parsed.netloc
 
     def end_json(self, code, payload, cookie=None, clear_cookie=False, extra=None):
         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -681,9 +593,9 @@ class Handler(SimpleHTTPRequestHandler):
             for key, value in extra:
                 self.send_header(key, value)
         if cookie:
-            self.send_header('Set-Cookie', 'oda=' + cookie + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + str(SESSION_SECONDS))
+            self.send_header('Set-Cookie', self.session_cookie(cookie))
         if clear_cookie:
-            self.send_header('Set-Cookie', 'oda=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
+            self.send_header('Set-Cookie', self.session_cookie('', clear=True))
         self.end_headers()
         self.wfile.write(body)
 
@@ -714,7 +626,8 @@ class Handler(SimpleHTTPRequestHandler):
         if candidate == data_root or candidate.startswith(data_root + os.sep):
             return MISSING
         name = os.path.basename(candidate)
-        if name.startswith('.') or name.endswith(('.py', '.key', '.env', '.pem')):
+        blocked = ('.py', '.pyc', '.pyo', '.key', '.env', '.pem', '.sqlite', '.db', '.log', '.bak')
+        if name.startswith('.') or name.endswith(blocked) or '__pycache__' in parts:
             return MISSING
         return candidate
 
@@ -767,6 +680,10 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
     def route(self, method, path):
+        if method in ('POST', 'PUT') and not self.origin_ok():
+            self.read_json()
+            self.end_json(403, err('origin', 'İstek kabul edilmedi'))
+            return
         if path == '/api/register' and method == 'POST':
             self.register()
         elif path == '/api/salt' and method == 'POST':
@@ -874,8 +791,7 @@ class Handler(SimpleHTTPRequestHandler):
         if row:
             self.end_json(200, {'legacy': True})
             return
-        fake = hashlib.sha256(b'pencere-onu-tuz|' + name_hash.encode('ascii')).digest()[:16]
-        self.end_json(200, {'salt': base64.b64encode(fake).decode('ascii')})
+        self.end_json(200, {'salt': base64.b64encode(cover_salt(name_hash)).decode('ascii')})
 
     def login(self):
         payload = self.read_json()
@@ -890,6 +806,8 @@ class Handler(SimpleHTTPRequestHandler):
         verifier = b64_bytes(payload.get('verifier'), 32)
         row = user_row(DB.users.find_one({'name_hash': name_hash or ''}))
         if not row:
+            digest = hashlib.sha256(verifier or (b'\x00' * 32)).digest()
+            same_bytes(digest, hashlib.sha256(b'\x00' * 32).digest())
             self.end_json(401, err('auth', 'Ad veya parola yanlış'))
             return
         if row['kdf_salt']:
@@ -897,7 +815,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.end_json(401, err('auth', 'Ad veya parola yanlış'))
                 return
             digest = hashlib.sha256(verifier).digest()
-            if not secrets.compare_digest(digest, row['password_hash']):
+            if not same_bytes(digest, row['password_hash']):
                 self.end_json(401, err('auth', 'Ad veya parola yanlış'))
                 return
         else:
@@ -906,7 +824,7 @@ class Handler(SimpleHTTPRequestHandler):
                 self.end_json(401, err('auth', 'Ad veya parola yanlış'))
                 return
             _, digest = hash_password(password, row['salt'])
-            if not secrets.compare_digest(digest, row['password_hash']):
+            if not same_bytes(digest, row['password_hash']):
                 self.end_json(401, err('auth', 'Ad veya parola yanlış'))
                 return
             kdf_salt = b64_bytes(payload.get('kdfSalt'), 16)
@@ -955,6 +873,7 @@ class Handler(SimpleHTTPRequestHandler):
         return body, open_session(user_id)
 
     def forgot(self):
+        started = time.monotonic()
         payload = self.read_json()
         if self.limited('forgot-ip:' + self.client_ip(), 5, 3600):
             return
@@ -984,6 +903,10 @@ class Handler(SimpleHTTPRequestHandler):
             DB.resets.delete_one({'_id': token_hash(raw)})
             self.end_json(503, err('mailFail', 'E-mail gönderilemedi'))
             return
+        if not raw:
+            remain = 1.0 - (time.monotonic() - started)
+            if remain > 0:
+                time.sleep(remain)
         self.end_json(200, {'ok': True, 'note': FORGOT_NOTE})
 
     def reset_row(self, digest):
@@ -1036,7 +959,7 @@ class Handler(SimpleHTTPRequestHandler):
         if not row:
             self.end_json(400, err('resetBad', 'Bağlantının süresi dolmuş veya bağlantı geçersiz'))
             return
-        if row['name_hash'] != name_hash:
+        if not same_bytes(row['name_hash'].encode('ascii'), name_hash.encode('ascii')):
             self.end_json(400, err('nameMismatch', 'Bu rumuz, bağlantıdaki hesapla eşleşmiyor'))
             return
         DB.users.update_one({'_id': row['user_id']}, {'$set': {
@@ -1046,6 +969,7 @@ class Handler(SimpleHTTPRequestHandler):
             'pass_wrap': store_wrap(pass_wrap),
         }})
         DB.resets.delete_many({'user_id': row['user_id']})
+        drop_sessions(row['user_id'])
         self.end_json(200, {'ok': True}, cookie=open_session(row['user_id']))
 
     def set_email(self):
@@ -1117,9 +1041,9 @@ class Handler(SimpleHTTPRequestHandler):
     def logout(self):
         if self.limited('out:' + self.client_ip(), 30, 60):
             return
-        token = self.token()
-        if token:
-            DB.sessions.delete_one({'_id': token})
+        digest = token_hash(self.token())
+        if digest:
+            DB.sessions.delete_one({'_id': digest})
         self.end_json(200, {'ok': True}, clear_cookie=True)
 
     def current_user(self):
@@ -1170,7 +1094,12 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main():
     load_pepper()
-    init_db()
+    try:
+        init_db()
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit('Veritabanına bağlanılamadı')
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print('Pervaz http://%s:%s' % (HOST, PORT), flush=True)
     print('Hesaplar MongoDB', flush=True)

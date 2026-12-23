@@ -3673,7 +3673,7 @@ async function enterAccount(path) {
     say(doorNote, 'err.browser');
     return;
   }
-  say(doorNote, 'err.locking');
+  say(doorNote, joining ? 'err.locking' : 'err.entering');
   const nameHash = await sha256Hex(name);
   let saltInfo = { salt: '' };
   if (!joining) {
@@ -3997,8 +3997,24 @@ async function leaveAccount() {
   showDoor();
 }
 
+function readResetToken() {
+  let token = '';
+  try {
+    const hash = location.hash.charAt(0) === '#' ? location.hash.slice(1) : location.hash;
+    token = new URLSearchParams(hash).get('reset') || new URLSearchParams(location.search).get('reset') || '';
+  } catch (err) {
+    token = '';
+  }
+  if (!token) return '';
+  const url = new URL(location.href);
+  url.searchParams.delete('reset');
+  url.hash = '';
+  history.replaceState(null, '', url.pathname + url.search);
+  return token;
+}
+
 async function greet() {
-  const reset = new URLSearchParams(location.search).get('reset');
+  const reset = readResetToken();
   if (reset) {
     gate = false;
     await openReset(reset);

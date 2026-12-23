@@ -5,3 +5,6 @@ __pycache__/
 data/smtp.env
 data/mongo.env
 data/recovery.key
+data/*.env
+data/*.key
+*.pem
