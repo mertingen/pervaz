@@ -287,6 +287,7 @@ function blankDoc() {
     id: uid(), title: '', customTitle: false, body: '', cursor: 0,
     created: Date.now(), updated: Date.now(), folderId: null, shelved: false,
     pieceId: null, sheetNo: 1, ink: '', flowed: false,
+    script: normalizeScript(script),
   };
 }
 
@@ -342,6 +343,7 @@ function normalizeDoc(doc) {
     sheetNo: Number.isFinite(doc.sheetNo) && doc.sheetNo > 0 ? Math.floor(doc.sheetNo) : 1,
     ink: fitInk(doc.body, doc.ink),
     flowed: doc.flowed === true,
+    script: normalizeScript(doc.script || script),
   };
 }
 
@@ -507,8 +509,24 @@ function applyScript() {
   });
 }
 
+function scriptGroup(doc) {
+  if (!doc) return [];
+  const mates = pieceMates(doc);
+  return mates.length ? mates : [doc];
+}
+
+// A page keeps the typewriter settings it was written with. Pages of one piece share them.
+function adoptScript(doc) {
+  const group = scriptGroup(doc);
+  const source = group.length ? group[0] : null;
+  script = normalizeScript(source && source.script ? source.script : script);
+  group.forEach((item) => { item.script = normalizeScript(script); });
+  applyScript();
+}
+
 function setScript(key, value) {
-  script = Object.assign({}, script, { [key]: value });
+  script = normalizeScript(Object.assign({}, script, { [key]: value }));
+  scriptGroup(active()).forEach((item) => { item.script = normalizeScript(script); });
   applyScript();
   if (!booting) persist();
   if (key === 'font' || key === 'size' || key === 'leading' || key === 'measure') {
@@ -1415,6 +1433,7 @@ function maybeBell() {
 }
 
 function loadDoc(doc) {
+  adoptScript(doc);
   catcher.value = doc.body;
   const cursor = Math.max(0, Math.min(doc.cursor || 0, doc.body.length));
   try { catcher.setSelectionRange(cursor, cursor); } catch (err) { /* the caret is applied again after the page settles */ }
@@ -1717,6 +1736,8 @@ function freshPage() {
   if (!next) {
     next = blankDoc();
     docs.unshift(next);
+  } else {
+    next.script = normalizeScript(script);
   }
   activeId = next.id;
   loadDoc(next);
@@ -2116,6 +2137,8 @@ function applyFlow(list, from, pages, caret, caretEnd, origin, localStart, local
   }
   const all = head.concat(kept);
   stampPiece(all);
+  const snap = normalizeScript(origin.script || script);
+  all.forEach((item) => { item.script = normalizeScript(snap); });
   let seen = 0;
   let home = kept[kept.length - 1];
   let local = home.body.length;
@@ -2186,6 +2209,7 @@ function showSheet(doc, pos) {
   if (!doc) return;
   const at = Math.max(0, Math.min(pos || 0, doc.body.length));
   if (activeId !== doc.id) settleShelf(active());
+  adoptScript(doc);
   activeId = doc.id;
   doc.cursor = at;
   catcher.value = doc.body;
@@ -2351,6 +2375,7 @@ function exportShelf() {
       created: doc.created,
       ink: doc.ink,
       flowed: doc.flowed === true,
+      script: normalizeScript(doc.script),
     })),
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
