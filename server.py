@@ -1101,10 +1101,13 @@ def main():
     except Exception:
         raise SystemExit('Veritabanına bağlanılamadı')
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print('Pervaz http://%s:%s' % (HOST, PORT), flush=True)
     print('Hesaplar MongoDB', flush=True)
     if smtp_ready():
         print('E-mail yolu açık', flush=True)
+    host, port = server.server_address[:2]
+    if ':' in str(host):
+        host = '[%s]' % host
+    print('Çalışıyor: http://%s:%s' % (host, port), flush=True)
     server.serve_forever()
 
 
